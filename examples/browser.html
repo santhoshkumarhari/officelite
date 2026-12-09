@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>officelite — browser demo</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #1a1a1a; max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.6rem; margin-bottom: 0.25rem; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  p.note { color: #444; }
+  .row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.75rem 0; }
+  button { font: inherit; padding: 0.45rem 0.9rem; border: 1px solid #8a8a8a; border-radius: 6px; background: #fff; cursor: pointer; }
+  button:hover { background: #f0f0f0; }
+  button.primary { background: #1f4e79; border-color: #1f4e79; color: #fff; }
+  button.primary:hover { background: #2e75b6; }
+  pre { background: #f4f4f4; border: 1px solid #ddd; border-radius: 6px; padding: 0.75rem; overflow-x: auto; font-size: 0.85rem; }
+  code { font-family: ui-monospace, Consolas, monospace; font-size: 0.9em; }
+</style>
+</head>
+<body>
+<h1>officelite browser demo</h1>
+<p class="note">Serve the package root first (ES modules need http), e.g. <code>npx serve .</code> then open <code>/examples/browser.html</code>.</p>
+
+<h2>Create files</h2>
+<div class="row">
+  <button class="primary" id="btn-xlsx">Download XLSX</button>
+  <button id="btn-docx">Download DOCX</button>
+  <button id="btn-pptx">Download PPTX</button>
+  <button id="btn-pdf">Download PDF</button>
+  <button id="btn-png">Download PNG</button>
+  <button id="btn-csv">Download CSV</button>
+</div>
+
+<h2>Inspect / convert a file</h2>
+<div class="row">
+  <input type="file" id="file-input" />
+  <button id="btn-md">Convert to Markdown</button>
+  <button id="btn-json">Show as JSON</button>
+</div>
+<pre id="output">Pick a file to detect, parse, and inspect it — or create one above.</pre>
+
+<script type="module">
+import * as ol from "../dist/index.js";
+
+const out = document.getElementById("output");
+const fileInput = document.getElementById("file-input");
+const people = [
+  { Name: "Ada Lovelace", Role: "Engineer", Score: 98 },
+  { Name: "Alan Turing", Role: "Mathematician", Score: 95 },
+];
+
+document.getElementById("btn-xlsx").addEventListener("click", () => {
+  ol.download("people.xlsx", ol.xlsx.write(people));
+});
+document.getElementById("btn-docx").addEventListener("click", () => {
+  const buf = ol.docx.write([
+    { heading: 1, text: "Team Report" },
+    { table: { rows: [["Name", "Score"], ...people.map((p) => [p.Name, p.Score])] } },
+  ]);
+  ol.download("report.docx", buf);
+});
+document.getElementById("btn-pptx").addEventListener("click", () => {
+  ol.download("deck.pptx", ol.pptx.write([{ title: "Demo Deck", bullets: ["Zero deps", "TypeScript", "Node + browser"] }]));
+});
+document.getElementById("btn-pdf").addEventListener("click", () => {
+  ol.download("notes.pdf", ol.pdf.write(["officelite demo", "Made entirely in your browser."]));
+});
+document.getElementById("btn-png").addEventListener("click", () => {
+  const data = new Uint8Array(16 * 16 * 4);
+  for (let i = 0; i < data.length; i += 4) { data[i] = 68; data[i + 1] = 114; data[i + 2] = 196; data[i + 3] = 255; }
+  ol.download("art.png", ol.png.encode({ width: 16, height: 16, data }));
+});
+document.getElementById("btn-csv").addEventListener("click", () => {
+  ol.download("people.csv", ol.csv.stringify(people), "text/csv");
+});
+
+async function selectedFileBytes() {
+  const file = fileInput.files?.[0];
+  if (!file) throw new Error("Choose a file first.");
+  return { file, bytes: new Uint8Array(await file.arrayBuffer()) };
+}
+
+document.getElementById("btn-json").addEventListener("click", async () => {
+  try {
+    const { file, bytes } = await selectedFileBytes();
+    const { format, data } = await ol.parse(bytes, { meta: true, asObjects: true });
+    let summary;
+    if (format === "xlsx") summary = { format, sheets: data.sheets.map((s) => ({ name: s.name, data: s.data })) };
+    else if (format === "docx") summary = { format, text: data.text.slice(0, 2000) };
+    else if (format === "pptx") summary = { format, slides: data.slides.map((s) => s.texts) };
+    else if (format === "pdf") summary = { format, text: data.text.slice(0, 2000) };
+    else if (["png", "jpg", "gif", "webp", "svg"].includes(format)) summary = { format, file: file.name, ...ol.image.info(bytes) };
+    else summary = { format, data };
+    out.textContent = JSON.stringify(summary, null, 2);
+  } catch (err) {
+    out.textContent = `Error: ${err.message}`;
+  }
+});
+
+document.getElementById("btn-md").addEventListener("click", async () => {
+  try {
+    const { bytes } = await selectedFileBytes();
+    const md = await ol.convert(bytes, { to: "md" });
+    out.textContent = String(md).slice(0, 4000);
+    ol.download("converted.md", String(md), "text/markdown");
+  } catch (err) {
+    out.textContent = `Error: ${err.message}`;
+  }
+});
+</script>
+</body>
+</html>

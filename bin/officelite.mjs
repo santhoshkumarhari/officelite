@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+/**
+ * officelite CLI
+ *   officelite convert <input> <output> [--from <format>] [--to <format>]
+ *                      [--sheet <name|index>] [--header|--no-header]
+ *   officelite info <input> [--format <format>]
+ *   officelite --help
+ */
+import { readFile, writeFile } from "node:fs/promises";
+import {
+  convert,
+  parse,
+  detectFormat,
+  formatFromFilename,
+  image,
+  version,
+} from "../dist/index.js";
+
+const USAGE = `officelite v${version} — convert and inspect office files
+
+Usage:
+  officelite convert <input> <output> [options]
+  officelite info <input> [options]
+
+Convert options:
+  --from <format>   Input format (default: from extension / sniffing)
+  --to <format>     Output format (default: from output extension)
+  --sheet <value>   Sheet name or 0-based index (xlsx)
+  --header          Treat first row as headers (default for objects)
+  --no-header       Do not treat first row as headers
+  --help, -h        Show this help
+
+Examples:
+  officelite convert data.csv data.xlsx
+  officelite convert report.docx report.md
+  officelite convert sheet.xlsx data.csv --sheet 0
+  officelite info deck.pptx
+`;
+
+function parseArgs(argv) {
+  const args = { _: [], flags: {} };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") args.flags.help = true;
+    else if (arg === "--header") args.flags.header = true;
+    else if (arg === "--no-header") args.flags.header = false;
+    else if (arg === "--from" || arg === "--to" || arg === "--sheet" || arg === "--format") {
+      args.flags[arg.slice(2)] = argv[++i];
+    } else if (arg.startsWith("--")) {
+      args.flags[arg.slice(2)] = true;
+    } else {
+      args._.push(arg);
+    }
+  }
+  return args;
+}
+
+function sheetValue(raw) {
+  if (raw == null) return undefined;
+  const n = Number(raw);
+  return Number.isInteger(n) && String(raw).trim() !== "" ? n : raw;
+}
+
+async function cmdConvert(args) {
+  const [inputPath, outputPath] = args._;
+  if (!inputPath || !outputPath) {
+    console.error("Usage: officelite convert <input> <output>");
+    process.exit(1);
+  }
+  const bytes = new Uint8Array(await readFile(inputPath));
+  const from = args.flags.from || formatFromFilename(inputPath) || (await detectFormat(bytes));
+  const to = args.flags.to || formatFromFilename(outputPath);
+  if (!to) {
+    console.error(`Cannot determine output format for "${outputPath}". Pass --to <format>.`);
+    process.exit(1);
+  }
+  const result = await convert(bytes, {
+    from,
+    to,
+    sheet: sheetValue(args.flags.sheet),
+    header: args.flags.header,
+  });
+  if (typeof result === "string") {
+    await writeFile(outputPath, result, "utf8");
+  } else {
+    await writeFile(outputPath, result);
+  }
+  console.log(`${inputPath} (${from}) -> ${outputPath} (${to})`);
+}
+
+function summarize(format, model, bytes) {
+  const summary = { format, bytes: bytes.length };
+  if (format === "xlsx" && model?.sheets) {
+    summary.sheets = model.sheets.map((s) => ({
+      name: s.name,
+      rows: s.rows.length,
+      columns: s.rows[0]?.length || 0,
+      merges: s.merges,
+      freeze: s.freeze,
+    }));
+  } else if (format === "csv" || format === "tsv") {
+    summary.rows = Array.isArray(model) ? model.length : 0;
+    summary.firstRow = Array.isArray(model) ? model[0] : undefined;
+  } else if (format === "docx" && model?.blocks) {
+    summary.blocks = model.blocks.length;
+    summary.paragraphs = model.blocks.filter((b) => b.type === "paragraph").length;
+    summary.tables = model.blocks.filter((b) => b.type === "table").length;
+    summary.characters = model.text?.length || 0;
+    summary.headings = model.blocks
+      .filter((b) => b.type === "paragraph" && /^Heading|^Title/.test(b.style || ""))
+      .slice(0, 10)
+      .map((b) => b.text);
+  } else if (format === "pptx" && model?.slides) {
+    summary.slides = model.slides.length;
+    summary.slideTexts = model.slides.map((s) => s.texts);
+  } else if (format === "pdf") {
+    summary.pages = model?.pages?.length;
+    summary.characters = model?.text?.length;
+  } else if (format === "xml" && model?.tag) {
+    summary.root = model.local;
+    summary.children = model.children?.length;
+  } else if (format === "json") {
+    summary.type = Array.isArray(model) ? "array" : typeof model;
+    if (Array.isArray(model)) summary.length = model.length;
+    else if (model && typeof model === "object") summary.keys = Object.keys(model);
+  } else if (format === "zip" && model?.names) {
+    summary.entries = model.names;
+  } else if (["png", "jpg", "gif", "webp", "svg", "bmp"].includes(format)) {
+    Object.assign(summary, image.info(bytes));
+  } else if (format === "gzip" || format === "deflate" || format === "zlib") {
+    summary.decompressedBytes = model?.length;
+  }
+  return summary;
+}
+
+async function cmdInfo(args) {
+  const [inputPath] = args._;
+  if (!inputPath) {
+    console.error("Usage: officelite info <input>");
+    process.exit(1);
+  }
+  const bytes = new Uint8Array(await readFile(inputPath));
+  const format =
+    args.flags.format || formatFromFilename(inputPath) || (await detectFormat(bytes));
+  let model;
+  try {
+    model = await parse(bytes, { format });
+  } catch (err) {
+    model = { error: err.message };
+  }
+  console.log(JSON.stringify(summarize(format, model, bytes), null, 2));
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (args.flags.help || args._.length === 0) {
+    console.log(USAGE);
+    return;
+  }
+  const [command, ...rest] = args._;
+  args._ = rest;
+  if (command === "convert") await cmdConvert(args);
+  else if (command === "info") await cmdInfo(args);
+  else {
+    console.error(`Unknown command "${command}"\n\n${USAGE}`);
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(`officelite: ${err?.message || err}`);
+  process.exit(1);
+});

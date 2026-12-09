@@ -1,0 +1,69 @@
+{
+  "name": "officelite",
+  "version": "0.1.0",
+  "description": "Lightweight zero-dependency office file toolkit: read/write XLSX, DOCX, PPTX, PDF, CSV, XML and images in Node and browsers.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./dist/*.js": "./dist/*.js",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "officelite": "./bin/officelite.mjs"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test",
+    "example": "npm run build && node examples/node-demo.mjs",
+    "cli": "npm run build && node bin/officelite.mjs",
+    "prepublishOnly": "npm run build && node --test"
+  },
+  "keywords": [
+    "xlsx",
+    "excel",
+    "exceljs",
+    "csv",
+    "docx",
+    "word",
+    "mammoth",
+    "pptx",
+    "powerpoint",
+    "pptxgenjs",
+    "pdf",
+    "office",
+    "openxml",
+    "spreadsheet",
+    "parser",
+    "xml",
+    "image",
+    "png",
+    "svg",
+    "compress",
+    "gzip",
+    "zero-dependency"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.1.0",
+    "typescript": "^7.0.2"
+  }
+}

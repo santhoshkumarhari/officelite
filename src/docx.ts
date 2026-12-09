@@ -1,0 +1,965 @@
+/**
+ * DOCX (Word) writer and reader.
+ *
+ * Write accepts a block array, a document object, or a plain string:
+ *   "Paragraph text"
+ *   { heading: 1, text: "Title" }
+ *   { text: "Hello", runs: [{ text: " bold", bold: true }] }
+ *   { list: ["one", "two"], ordered: true }
+ *   { table: { rows: [["A","B"],["1","2"]], header: true } }
+ *   { pageBreak: true }
+ *
+ * Read returns { blocks, text } and can be re-written directly.
+ * toHTML / toMarkdown / toText mirror mammoth-style conversions.
+ */
+import { zipRead, zipWrite, zipGetText, type BytesInput } from "./zip.js";
+import {
+  elem,
+  raw,
+  escapeXml,
+  escapeAttr,
+  XML_DECL,
+  parseXml,
+  find,
+  findAll,
+  child,
+  childrenOf,
+  textContent,
+  type XmlNode,
+} from "./xml.js";
+import { isPlainObject, toBytesAsync } from "./utils.js";
+
+export interface DocxRun {
+  text: string;
+  bold?: boolean;
+  b?: boolean;
+  italic?: boolean;
+  i?: boolean;
+  underline?: boolean;
+  u?: boolean;
+  strike?: boolean;
+  color?: string;
+  size?: number;
+  font?: string;
+  [key: string]: unknown;
+}
+
+export type DocxRunInput = string | DocxRun;
+
+export interface DocxParagraphStyle {
+  font?: string;
+  size?: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  [key: string]: unknown;
+}
+
+export interface DocxTableInput {
+  rows: unknown[][];
+  header?: boolean;
+  widths?: number[];
+  headerFill?: string;
+  [key: string]: unknown;
+}
+
+export type DocxBlockInput =
+  | string
+  | DocxRunInput[]
+  | {
+      heading?: number | string;
+      text?: string;
+      p?: string;
+      paragraph?: string;
+      runs?: DocxRunInput[];
+      style?: string;
+      align?: string;
+      type?: string;
+      list?: unknown[];
+      ordered?: boolean;
+      table?: DocxTableInput;
+      rows?: unknown[][];
+      pageBreak?: boolean;
+      spacer?: number;
+      [key: string]: unknown;
+    };
+
+export interface DocxWriteOptions {
+  title?: string;
+  creator?: string;
+  pageSize?: "Letter" | "A4" | { width: number; height: number };
+  margins?: { top?: number; right?: number; bottom?: number; left?: number };
+  styles?: Record<string, DocxParagraphStyle>;
+  compression?: string;
+  parts?: Record<string, string | Uint8Array | null>;
+  onBeforeWrite?: (parts: Record<string, string | Uint8Array | null>) => void;
+  modified?: Date;
+  [key: string]: unknown;
+}
+
+export interface DocxReadOptions {
+  [key: string]: unknown;
+}
+
+export interface DocxReadParagraph {
+  type: "paragraph";
+  style?: string;
+  text: string;
+  runs: DocxRun[];
+  list?: boolean;
+  ordered?: boolean;
+}
+
+export interface DocxReadTable {
+  type: "table";
+  rows: string[][];
+}
+
+export type DocxReadBlock = DocxReadParagraph | DocxReadTable;
+
+export interface DocxDocument {
+  blocks: DocxReadBlock[];
+  text: string;
+}
+
+type NormalizedRun = Required<
+  Pick<DocxRun, "text">
+> &
+  DocxRun;
+
+type NormalizedBlock =
+  | { kind: "paragraph"; style?: string; align?: string; runs: NormalizedRun[] }
+  | { kind: "list"; ordered: boolean; items: NormalizedRun[][] }
+  | {
+      kind: "table";
+      rows: unknown[][];
+      header: boolean;
+      widths?: number[];
+      headerFill?: string;
+    }
+  | { kind: "pageBreak" }
+  | { kind: "spacer"; count: number };
+
+const TWIPS_PER_INCH = 1440;
+
+function normalizeRun(run: DocxRunInput | unknown): NormalizedRun {
+  if (typeof run === "string") return { text: run };
+  if (run != null && typeof run === "object") {
+    const r = run as DocxRun;
+    const text = r.text != null ? String(r.text) : "";
+    return { ...r, text };
+  }
+  return { text: run == null ? "" : String(run) };
+}
+
+function runsFromText(text: string | undefined, extra?: Partial<DocxRun>): NormalizedRun[] {
+  if (text == null || text === "") return extra ? [{ text: "", ...extra }] : [];
+  return [{ text, ...extra }];
+}
+
+function normalizeBlocks(input: unknown): NormalizedBlock[] {
+  let blocksInput: unknown[] = [];
+  if (typeof input === "string") blocksInput = [input];
+  else if (Array.isArray(input)) blocksInput = input;
+  else if (isPlainObject(input) && Array.isArray(input.blocks)) blocksInput = input.blocks as unknown[];
+  else if (input != null) blocksInput = [input];
+
+  const out: NormalizedBlock[] = [];
+  for (const block of blocksInput) {
+    if (typeof block === "string") {
+      out.push({ kind: "paragraph", runs: runsFromText(block) });
+      continue;
+    }
+    if (Array.isArray(block)) {
+      out.push({ kind: "paragraph", runs: block.map(normalizeRun) });
+      continue;
+    }
+    if (!isPlainObject(block)) {
+      out.push({ kind: "paragraph", runs: runsFromText(block == null ? "" : String(block)) });
+      continue;
+    }
+    const b = block as Record<string, unknown>;
+    if (b.pageBreak === true) {
+      out.push({ kind: "pageBreak" });
+      continue;
+    }
+    if (typeof b.spacer === "number") {
+      out.push({ kind: "spacer", count: Math.max(1, Math.floor(b.spacer)) });
+      continue;
+    }
+    if (Array.isArray(b.list)) {
+      const items = (b.list as unknown[]).map((item) => {
+        if (Array.isArray(item)) return item.map(normalizeRun);
+        if (isPlainObject(item)) {
+          const runs = (item.runs as DocxRunInput[] | undefined) || runsFromText(item.text as string | undefined);
+          return runs.map(normalizeRun);
+        }
+        return runsFromText(item == null ? "" : String(item));
+      });
+      out.push({ kind: "list", ordered: b.ordered === true, items });
+      continue;
+    }
+    if (isPlainObject(b.table) || (b.type === "table" && Array.isArray(b.rows))) {
+      const table = (isPlainObject(b.table) ? b.table : b) as DocxTableInput;
+      out.push({
+        kind: "table",
+        rows: (table.rows || []) as unknown[][],
+        header: table.header !== false,
+        widths: table.widths,
+        headerFill: table.headerFill,
+      });
+      continue;
+    }
+    // Paragraph-like (includes read-model blocks with type:"paragraph").
+    const heading = b.heading;
+    let style = typeof b.style === "string" ? b.style : undefined;
+    if (heading != null) {
+      if (typeof heading === "number") style = `Heading${heading}`;
+      else if (heading === "title" || heading === "Title") style = "Title";
+      else style = String(heading);
+    }
+    const text = (b.text ?? b.p ?? b.paragraph) as string | undefined;
+    const extra: Partial<DocxRun> = {};
+    if (b.bold != null) extra.bold = Boolean(b.bold);
+    if (b.italic != null) extra.italic = Boolean(b.italic);
+    if (typeof b.color === "string") extra.color = b.color;
+    if (typeof b.size === "number") extra.size = b.size;
+    let runs: NormalizedRun[];
+    if (Array.isArray(b.runs)) runs = (b.runs as DocxRunInput[]).map(normalizeRun);
+    else runs = runsFromText(text, extra);
+    out.push({
+      kind: "paragraph",
+      style,
+      align: typeof b.align === "string" ? b.align : undefined,
+      runs,
+    });
+  }
+  return out;
+}
+
+function runFlags(run: NormalizedRun): { bold: boolean; italic: boolean } {
+  return {
+    bold: Boolean(run.bold ?? run.b),
+    italic: Boolean(run.italic ?? run.i),
+  };
+}
+
+function runPrXml(run: NormalizedRun): string {
+  const { bold, italic } = runFlags(run);
+  const underline = Boolean(run.underline ?? run.u);
+  const parts: string[] = [];
+  parts.push(
+    elem("w:rFonts", {
+      "w:ascii": run.font || "Calibri",
+      "w:hAnsi": run.font || "Calibri",
+      "w:cs": run.font || "Calibri",
+    })
+  );
+  if (bold) parts.push("<w:b/>");
+  if (italic) parts.push("<w:i/>");
+  if (run.strike) parts.push("<w:strike/>");
+  if (underline) parts.push('<w:u w:val="single"/>');
+  if (run.color) parts.push(elem("w:color", { "w:val": String(run.color).replace(/^#/, "") }));
+  if (run.size) {
+    const halfPoints = String(Math.round(run.size * 2));
+    parts.push(elem("w:sz", { "w:val": halfPoints }));
+    parts.push(elem("w:szCs", { "w:val": halfPoints }));
+  }
+  return parts.length ? elem("w:rPr", null, raw(parts.join(""))) : "";
+}
+
+function runXml(run: NormalizedRun): string {
+  return elem("w:r", null, raw(runPrXml(run) + elem("w:t", { "xml:space": "preserve" }, raw(escapeXml(run.text)))));
+}
+
+function paragraphXml(block: Extract<NormalizedBlock, { kind: "paragraph" }>): string {
+  const pPrParts: string[] = [];
+  if (block.style) pPrParts.push(elem("w:pStyle", { "w:val": block.style }));
+  if (block.align) pPrParts.push(elem("w:jc", { "w:val": block.align }));
+  const pPr = pPrParts.length ? elem("w:pPr", null, raw(pPrParts.join(""))) : "";
+  return elem("w:p", null, raw(pPr + block.runs.map(runXml).join("")));
+}
+
+function listParagraphXml(runs: NormalizedRun[], numId: number): string {
+  const pPr = elem(
+    "w:pPr",
+    null,
+    raw(
+      elem("w:pStyle", { "w:val": "ListParagraph" }) +
+        elem("w:numPr", null, raw(elem("w:ilvl", { "w:val": "0" }) + elem("w:numId", { "w:val": String(numId) })))
+    )
+  );
+  return elem("w:p", null, raw(pPr + runs.map(runXml).join("")));
+}
+
+function cellParagraphsXml(cell: unknown): string {
+  if (Array.isArray(cell)) {
+    return elem("w:p", null, raw(cell.map((r) => runXml(normalizeRun(r))).join("")));
+  }
+  if (isPlainObject(cell) && Array.isArray((cell as DocxRun).runs)) {
+    return elem(
+      "w:p",
+      null,
+      raw(((cell as { runs: DocxRunInput[] }).runs).map((r) => runXml(normalizeRun(r))).join(""))
+    );
+  }
+  const text = isPlainObject(cell) && "text" in cell ? String((cell as DocxRun).text ?? "") : cell == null ? "" : String(cell);
+  const runs = isPlainObject(cell) && ("text" in cell)
+    ? [normalizeRun(cell as DocxRun)]
+    : runsFromText(text);
+  return elem("w:p", null, raw(runs.map(runXml).join("")));
+}
+
+function tableXml(block: Extract<NormalizedBlock, { kind: "table" }>, pageWidthTwips: number): string {
+  const colCount = Math.max(1, ...block.rows.map((r) => (Array.isArray(r) ? r.length : 1)));
+  const widthsTwips = block.widths && block.widths.length === colCount
+    ? block.widths.map((w) => Math.round(w * TWIPS_PER_INCH))
+    : new Array<number>(colCount).fill(Math.floor(pageWidthTwips / colCount));
+  const grid = widthsTwips.map((w) => elem("w:gridCol", { "w:w": String(w) })).join("");
+  const border = (name: string) =>
+    elem(`w:${name}`, { "w:val": "single", "w:sz": "4", "w:space": "0", "w:color": "BFBFBF" });
+  const tblPr = elem(
+    "w:tblPr",
+    null,
+    raw(
+      elem("w:tblW", { "w:w": "0", "w:type": "auto" }) +
+        elem(
+          "w:tblBorders",
+          null,
+          raw(border("top") + border("left") + border("bottom") + border("right") + border("insideH") + border("insideV"))
+        )
+    )
+  );
+  const rowsXml = block.rows
+    .map((row, rowIdx) => {
+      const cells = (Array.isArray(row) ? row : [row]).map((cell) => {
+        const tcPrParts: string[] = [];
+        const isHeader = block.header && rowIdx === 0;
+        if (isHeader) {
+          tcPrParts.push(
+            elem("w:shd", { "w:val": "clear", "w:color": "auto", "w:fill": (block.headerFill || "D9E1F2").replace(/^#/, "") })
+          );
+        }
+        const tcPr = tcPrParts.length ? elem("w:tcPr", null, raw(tcPrParts.join(""))) : "";
+        return elem("w:tc", null, raw(tcPr + cellParagraphsXml(cell)));
+      });
+      // Pad short rows so every row has the same number of cells.
+      while (cells.length < colCount) cells.push(elem("w:tc", null, raw(elem("w:p", null))));
+      return elem("w:tr", null, raw(cells.join("")));
+    })
+    .join("");
+  return elem(
+    "w:tbl",
+    null,
+    raw(tblPr + elem("w:tblGrid", null, raw(grid)) + rowsXml)
+  );
+}
+
+interface StyleDef {
+  id: string;
+  name: string;
+  size?: number;
+  bold?: boolean;
+  italic?: boolean;
+  color?: string;
+  font?: string;
+  basedOn?: string;
+  next?: string;
+  qFormat?: boolean;
+  outlineLvl?: number;
+}
+
+function styleDefXml(def: StyleDef, overrides: DocxParagraphStyle | undefined): string {
+  const size = overrides?.size ?? def.size;
+  const bold = overrides?.bold ?? def.bold;
+  const italic = overrides?.italic ?? def.italic;
+  const color = overrides?.color ?? def.color;
+  const font = overrides?.font ?? def.font ?? "Calibri";
+  const rPrParts: string[] = [];
+  rPrParts.push(
+    elem("w:rFonts", { "w:ascii": font, "w:hAnsi": font, "w:cs": font })
+  );
+  if (bold) rPrParts.push("<w:b/>");
+  if (italic) rPrParts.push("<w:i/>");
+  if (color) rPrParts.push(elem("w:color", { "w:val": String(color).replace(/^#/, "") }));
+  if (size) {
+    const half = String(Math.round(size * 2));
+    rPrParts.push(elem("w:sz", { "w:val": half }));
+    rPrParts.push(elem("w:szCs", { "w:val": half }));
+  }
+  const pPrParts: string[] = [];
+  if (def.outlineLvl != null) pPrParts.push(elem("w:outlineLvl", { "w:val": String(def.outlineLvl) }));
+  const parts: string[] = [];
+  if (def.basedOn) parts.push(elem("w:basedOn", { "w:val": def.basedOn }));
+  if (def.next) parts.push(elem("w:next", { "w:val": def.next }));
+  if (def.qFormat) parts.push("<w:qFormat/>");
+  if (pPrParts.length) parts.push(elem("w:pPr", null, raw(pPrParts.join(""))));
+  parts.push(elem("w:rPr", null, raw(rPrParts.join(""))));
+  return elem(
+    "w:style",
+    {
+      "w:type": "paragraph",
+      "w:styleId": def.id,
+      "w:default": def.id === "Normal" ? "1" : undefined,
+    },
+    raw(elem("w:name", { "w:val": def.name }) + parts.join(""))
+  );
+}
+
+function stylesXml(options: DocxWriteOptions): string {
+  const overrides = options.styles || {};
+  const defs: StyleDef[] = [
+    { id: "Normal", name: "Normal", size: 11, qFormat: true },
+    { id: "Title", name: "Title", size: 28, bold: true, color: "1F3864", basedOn: "Normal", qFormat: true },
+    { id: "Heading1", name: "heading 1", size: 16, bold: true, color: "1F4E79", basedOn: "Normal", next: "Normal", qFormat: true, outlineLvl: 0 },
+    { id: "Heading2", name: "heading 2", size: 13, bold: true, color: "2E75B6", basedOn: "Normal", next: "Normal", qFormat: true, outlineLvl: 1 },
+    { id: "Heading3", name: "heading 3", size: 12, bold: true, color: "2E75B6", basedOn: "Normal", next: "Normal", qFormat: true, outlineLvl: 2 },
+    { id: "Heading4", name: "heading 4", size: 11, bold: true, italic: true, basedOn: "Normal", next: "Normal", qFormat: true, outlineLvl: 3 },
+    { id: "ListParagraph", name: "List Paragraph", basedOn: "Normal" },
+  ];
+  const stylesBody = defs.map((d) => styleDefXml(d, overrides[d.id])).join("");
+  return (
+    XML_DECL +
+    elem(
+      "w:styles",
+      {
+        "xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+      },
+      raw(
+        elem(
+          "w:docDefaults",
+          null,
+          raw(
+            elem(
+              "w:rPrDefault",
+              null,
+              raw(
+                elem(
+                  "w:rPr",
+                  null,
+                  raw(
+                    elem("w:rFonts", { "w:ascii": "Calibri", "w:hAnsi": "Calibri", "w:cs": "Calibri" }) +
+                      elem("w:sz", { "w:val": "22" }) +
+                      elem("w:szCs", { "w:val": "22" })
+                  )
+                )
+              )
+            )
+          )
+        ) + stylesBody
+      )
+    )
+  );
+}
+
+function numberingXml(): string {
+  const abstractNum = (id: number, fmt: string, text: string) =>
+    elem(
+      "w:abstractNum",
+      { "w:abstractNumId": String(id) },
+      raw(
+        elem(
+          "w:lvl",
+          { "w:ilvl": "0" },
+          raw(
+            elem("w:start", { "w:val": "1" }) +
+              elem("w:numFmt", { "w:val": fmt }) +
+              elem("w:lvlText", { "w:val": text }) +
+              elem("w:lvlJc", { "w:val": "left" }) +
+              elem("w:pPr", null, raw(elem("w:ind", { "w:left": "720", "w:hanging": "360" })))
+          )
+        )
+      )
+    );
+  const num = (numId: number, abstractId: number) =>
+    elem("w:num", { "w:numId": String(numId) }, raw(elem("w:abstractNumId", { "w:val": String(abstractId) })));
+  return (
+    XML_DECL +
+    elem(
+      "w:numbering",
+      { "xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main" },
+      raw(
+        abstractNum(0, "bullet", "•") +
+          abstractNum(1, "decimal", "%1.") +
+          num(1, 0) +
+          num(2, 1)
+      )
+    )
+  );
+}
+
+function pageSetup(options: DocxWriteOptions): {
+  widthTwips: number;
+  heightTwips: number;
+  marginTop: number;
+  marginRight: number;
+  marginBottom: number;
+  marginLeft: number;
+} {
+  let widthIn = 8.5;
+  let heightIn = 11;
+  if (options.pageSize === "A4") {
+    widthIn = 8.27;
+    heightIn = 11.69;
+  } else if (isPlainObject(options.pageSize)) {
+    widthIn = options.pageSize.width;
+    heightIn = options.pageSize.height;
+  }
+  const m = options.margins || {};
+  return {
+    widthTwips: Math.round(widthIn * TWIPS_PER_INCH),
+    heightTwips: Math.round(heightIn * TWIPS_PER_INCH),
+    marginTop: Math.round((m.top ?? 1) * TWIPS_PER_INCH),
+    marginRight: Math.round((m.right ?? 1) * TWIPS_PER_INCH),
+    marginBottom: Math.round((m.bottom ?? 1) * TWIPS_PER_INCH),
+    marginLeft: Math.round((m.left ?? 1) * TWIPS_PER_INCH),
+  };
+}
+
+function corePropsXml(options: DocxWriteOptions): string {
+  const now = (options.modified instanceof Date ? options.modified : new Date()).toISOString();
+  const creator = options.creator || "officelite";
+  const title = options.title || "";
+  return (
+    XML_DECL +
+    `<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">` +
+    (title ? elem("dc:title", null, raw(escapeXml(title))) : "<dc:title/>") +
+    elem("dc:creator", null, raw(escapeXml(creator))) +
+    elem("cp:lastModifiedBy", null, raw(escapeXml(creator))) +
+    `<dcterms:created xsi:type="dcterms:W3CDTF">${escapeXml(now)}</dcterms:created>` +
+    `<dcterms:modified xsi:type="dcterms:W3CDTF">${escapeXml(now)}</dcterms:modified>` +
+    `</cp:coreProperties>`
+  );
+}
+
+function applyParts(
+  parts: Record<string, string | Uint8Array | null>,
+  options: DocxWriteOptions
+): void {
+  if (options.parts) {
+    for (const [name, content] of Object.entries(options.parts)) parts[name] = content;
+  }
+  if (typeof options.onBeforeWrite === "function") options.onBeforeWrite(parts);
+}
+
+/**
+ * Write a DOCX file from blocks or a document object.
+ * @returns {Uint8Array}
+ */
+export function writeDocx(
+  input: unknown,
+  options: DocxWriteOptions = {}
+): Uint8Array {
+  if (input == null) throw new TypeError("docx.write: input is required");
+  const blocks = normalizeBlocks(input);
+  const page = pageSetup(options);
+  const contentWidthTwips = page.widthTwips - page.marginLeft - page.marginRight;
+
+  const bodyParts: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "paragraph") {
+      bodyParts.push(paragraphXml(block));
+    } else if (block.kind === "list") {
+      const numId = block.ordered ? 2 : 1;
+      for (const item of block.items) bodyParts.push(listParagraphXml(item, numId));
+    } else if (block.kind === "table") {
+      bodyParts.push(tableXml(block, contentWidthTwips));
+    } else if (block.kind === "pageBreak") {
+      bodyParts.push(
+        elem("w:p", null, raw(elem("w:r", null, raw(elem("w:br", { "w:type": "page" })))))
+      );
+    } else if (block.kind === "spacer") {
+      for (let i = 0; i < block.count; i++) bodyParts.push(elem("w:p", null));
+    }
+  }
+
+  const sectPr = elem(
+    "w:sectPr",
+    null,
+    raw(
+      elem("w:pgSz", { "w:w": String(page.widthTwips), "w:h": String(page.heightTwips) }) +
+        elem("w:pgMar", {
+          "w:top": String(page.marginTop),
+          "w:right": String(page.marginRight),
+          "w:bottom": String(page.marginBottom),
+          "w:left": String(page.marginLeft),
+          "w:header": "720",
+          "w:footer": "720",
+          "w:gutter": "0",
+        }) +
+        elem("w:cols", { "w:space": "720" }) +
+        elem("w:docGrid", { "w:linePitch": "360" })
+    )
+  );
+
+  const documentXml =
+    XML_DECL +
+    elem(
+      "w:document",
+      {
+        "xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+        "xmlns:r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+      },
+      raw(elem("w:body", null, raw(bodyParts.join("") + sectPr)))
+    );
+
+  const contentTypes =
+    XML_DECL +
+    elem(
+      "Types",
+      { xmlns: "http://schemas.openxmlformats.org/package/2006/content-types" },
+      raw(
+        elem("Default", { Extension: "rels", ContentType: "application/vnd.openxmlformats-package.relationships+xml" }) +
+          elem("Default", { Extension: "xml", ContentType: "application/xml" }) +
+          elem("Override", { PartName: "/word/document.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" }) +
+          elem("Override", { PartName: "/word/styles.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml" }) +
+          elem("Override", { PartName: "/word/numbering.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml" }) +
+          elem("Override", { PartName: "/docProps/core.xml", ContentType: "application/vnd.openxmlformats-package.core-properties+xml" })
+      )
+    );
+
+  const rootRels =
+    XML_DECL +
+    elem(
+      "Relationships",
+      { xmlns: "http://schemas.openxmlformats.org/package/2006/relationships" },
+      raw(
+        elem("Relationship", { Id: "rId1", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument", Target: "word/document.xml" }) +
+          elem("Relationship", { Id: "rId2", Type: "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties", Target: "docProps/core.xml" })
+      )
+    );
+
+  const documentRels =
+    XML_DECL +
+    elem(
+      "Relationships",
+      { xmlns: "http://schemas.openxmlformats.org/package/2006/relationships" },
+      raw(
+        elem("Relationship", { Id: "rId1", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", Target: "styles.xml" }) +
+          elem("Relationship", { Id: "rId2", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering", Target: "numbering.xml" })
+      )
+    );
+
+  const parts: Record<string, string | Uint8Array | null> = {
+    "[Content_Types].xml": contentTypes,
+    "_rels/.rels": rootRels,
+    "docProps/core.xml": corePropsXml(options),
+    "word/document.xml": documentXml,
+    "word/styles.xml": stylesXml(options),
+    "word/numbering.xml": numberingXml(),
+    "word/_rels/document.xml.rels": documentRels,
+  };
+  applyParts(parts, options);
+  const partList = Object.entries(parts)
+    .filter(([, content]) => content != null)
+    .map(([name, content]) => ({ name, data: content as string | Uint8Array }));
+  return zipWrite(partList, {
+    compression: options.compression ?? "deflate",
+    modified: options.modified,
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Reading                                                             */
+/* ------------------------------------------------------------------ */
+
+function collectRuns(node: XmlNode, runs: DocxRun[]): void {
+  for (const childNode of node.children) {
+    if (childNode.local === "r") {
+      const rPr = child(childNode, "rPr");
+      const run: DocxRun = { text: "" };
+      if (rPr) {
+        const b = child(rPr, "b");
+        const i = child(rPr, "i");
+        const u = child(rPr, "u");
+        const strike = child(rPr, "strike");
+        const color = child(rPr, "color");
+        const sz = child(rPr, "sz");
+        if (b && b.attrs.val !== "false" && b.attrs.val !== "0") run.bold = true;
+        if (i && i.attrs.val !== "false" && i.attrs.val !== "0") run.italic = true;
+        if (u && u.attrs.val !== "none") run.underline = true;
+        if (strike) run.strike = true;
+        if (color?.attrs.val && color.attrs.val !== "auto") run.color = color.attrs.val;
+        if (sz?.attrs.val) run.size = parseInt(sz.attrs.val, 10) / 2;
+      }
+      let text = "";
+      const collectText = (n: XmlNode): void => {
+        if (n.local === "t") text += textContent(n);
+        else if (n.local === "tab") text += "\t";
+        else if (n.local === "br") text += "\n";
+        for (const c of n.children) collectText(c);
+      };
+      collectText(childNode);
+      run.text = text;
+      runs.push(run);
+    } else {
+      collectRuns(childNode, runs);
+    }
+  }
+}
+
+function parseNumbering(files: Map<string, Uint8Array>): Map<number, boolean> {
+  // numId -> ordered?
+  const result = new Map<number, boolean>();
+  const text = zipGetText(files, "word/numbering.xml");
+  if (!text) return result;
+  const root = parseXml(text);
+  const abstractFormats = new Map<number, boolean>();
+  for (const abs of findAll(root, "abstractNum")) {
+    const id = parseInt(abs.attrs.abstractNumId || "", 10);
+    const lvl = child(abs, "lvl");
+    const fmt = child(lvl, "numFmt")?.attrs.val || "bullet";
+    abstractFormats.set(id, fmt !== "bullet" && fmt !== "none");
+  }
+  for (const num of findAll(root, "num")) {
+    const numId = parseInt(num.attrs.numId || "", 10);
+    const absId = parseInt(child(num, "abstractNumId")?.attrs.val || "", 10);
+    if (!Number.isNaN(numId)) result.set(numId, abstractFormats.get(absId) ?? false);
+  }
+  return result;
+}
+
+function paragraphFromNode(
+  pNode: XmlNode,
+  numbering: Map<number, boolean>
+): DocxReadParagraph {
+  const pPr = child(pNode, "pPr");
+  const style = child(pPr, "pStyle")?.attrs.val || undefined;
+  const numPr = child(pPr, "numPr");
+  const runs: DocxRun[] = [];
+  collectRuns(pNode, runs);
+  const text = runs.map((r) => r.text).join("");
+  const block: DocxReadParagraph = { type: "paragraph", style, text, runs };
+  if (numPr) {
+    const numId = parseInt(child(numPr, "numId")?.attrs.val || "0", 10);
+    block.list = true;
+    block.ordered = numbering.get(numId) ?? false;
+  }
+  return block;
+}
+
+function tableFromNode(tblNode: XmlNode, numbering: Map<number, boolean>): DocxReadTable {
+  const rows: string[][] = [];
+  for (const tr of childrenOf(tblNode, "tr")) {
+    const row: string[] = [];
+    for (const tc of childrenOf(tr, "tc")) {
+      const cellTexts: string[] = [];
+      for (const p of childrenOf(tc, "p")) {
+        cellTexts.push(paragraphFromNode(p, numbering).text);
+      }
+      row.push(cellTexts.join("\n"));
+    }
+    rows.push(row);
+  }
+  return { type: "table", rows };
+}
+
+/**
+ * Read a DOCX file into { blocks, text }.
+ */
+export async function readDocx(
+  input: BytesInput | Blob,
+  _options: DocxReadOptions = {}
+): Promise<DocxDocument> {
+  void _options;
+  const bytes = await toBytesAsync(input);
+  let files: Map<string, Uint8Array>;
+  try {
+    files = zipRead(bytes).files;
+  } catch (err) {
+    throw new Error(`docx.read: ${(err as Error).message}`);
+  }
+  const docText = zipGetText(files, "word/document.xml");
+  if (!docText) throw new Error("docx.read: not a DOCX file (word/document.xml missing)");
+  const root = parseXml(docText);
+  const body = find(root, "body");
+  const numbering = parseNumbering(files);
+  const blocks: DocxReadBlock[] = [];
+  if (body) {
+    for (const node of body.children) {
+      if (node.local === "p") blocks.push(paragraphFromNode(node, numbering));
+      else if (node.local === "tbl") blocks.push(tableFromNode(node, numbering));
+    }
+  }
+  return { blocks, text: blocksToText(blocks) };
+}
+
+export function blocksToText(blocks: DocxReadBlock[]): string {
+  const lines: string[] = [];
+  blocks.forEach((block, idx) => {
+    if (block.type === "table") {
+      for (const row of block.rows) lines.push(row.join("\t"));
+    } else if (block.list) {
+      lines.push(`${block.ordered ? `${idx + 1}.` : "-"} ${block.text}`);
+    } else {
+      lines.push(block.text);
+    }
+  });
+  return lines.join("\n");
+}
+
+/* ------------------------------------------------------------------ */
+/* HTML / Markdown conversions (mammoth-style, customisable)           */
+/* ------------------------------------------------------------------ */
+
+export interface DocxHtmlOptions {
+  /** Map Word style names to HTML tags, e.g. { Heading1: "h2" }. */
+  styleMap?: Record<string, string>;
+  /** Wrap in a full HTML document. */
+  fullPage?: boolean;
+  title?: string;
+  /** Render the first row of each table as <th>. */
+  tableHeader?: boolean;
+  [key: string]: unknown;
+}
+
+const DEFAULT_HEADING_TAGS: Record<string, string> = {
+  Title: "h1",
+  Heading1: "h1",
+  Heading2: "h2",
+  Heading3: "h3",
+  Heading4: "h4",
+  Heading5: "h5",
+  Heading6: "h6",
+};
+
+function runToHtml(run: DocxRun): string {
+  let html = escapeXml(run.text);
+  if (run.underline) html = `<u>${html}</u>`;
+  if (run.italic ?? run.i) html = `<em>${html}</em>`;
+  if (run.bold ?? run.b) html = `<strong>${html}</strong>`;
+  const styles: string[] = [];
+  if (run.color) styles.push(`color:#${String(run.color).replace(/^#/, "")}`);
+  if (run.size) styles.push(`font-size:${run.size}pt`);
+  if (styles.length) html = `<span style="${escapeAttr(styles.join(";"))}">${html}</span>`;
+  return html;
+}
+
+function runsToHtml(runs: DocxRun[]): string {
+  return runs.map(runToHtml).join("");
+}
+
+async function resolveDocument(
+  input: BytesInput | Blob | DocxDocument | DocxBlockInput[] | unknown
+): Promise<DocxDocument> {
+  if (input != null && typeof input === "object" && !Array.isArray(input)) {
+    const maybe = input as DocxDocument;
+    if (Array.isArray(maybe.blocks)) return maybe;
+  }
+  return readDocx(input as BytesInput | Blob);
+}
+
+/** Convert a DOCX (bytes, Blob, or read model) to HTML. */
+export async function docxToHtml(
+  input: BytesInput | Blob | DocxDocument,
+  options: DocxHtmlOptions = {}
+): Promise<string> {
+  const doc = await resolveDocument(input);
+  const tagMap = { ...DEFAULT_HEADING_TAGS, ...(options.styleMap || {}) };
+  const parts: string[] = [];
+  let listOpen: "ul" | "ol" | null = null;
+  const closeList = (): void => {
+    if (listOpen) {
+      parts.push(`</${listOpen}>`);
+      listOpen = null;
+    }
+  };
+  for (const block of doc.blocks) {
+    if (block.type === "paragraph" && block.list) {
+      const wanted = block.ordered ? "ol" : "ul";
+      if (listOpen !== wanted) {
+        closeList();
+        parts.push(`<${wanted}>`);
+        listOpen = wanted;
+      }
+      parts.push(`<li>${runsToHtml(block.runs)}</li>`);
+      continue;
+    }
+    closeList();
+    if (block.type === "table") {
+      const rowsHtml = block.rows
+        .map((row, rIdx) => {
+          const tag = options.tableHeader && rIdx === 0 ? "th" : "td";
+          const cells = row.map((cell) => `<${tag}>${escapeXml(cell)}</${tag}>`).join("");
+          return `<tr>${cells}</tr>`;
+        })
+        .join("");
+      parts.push(`<table>${rowsHtml}</table>`);
+    } else {
+      const tag = (block.style && tagMap[block.style]) || "p";
+      parts.push(`<${tag}>${runsToHtml(block.runs)}</${tag}>`);
+    }
+  }
+  closeList();
+  const bodyHtml = parts.join("\n");
+  if (options.fullPage) {
+    const title = options.title || "Document";
+    return `<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>${escapeXml(title)}</title><style>body{font-family:Calibri,Arial,sans-serif;line-height:1.5;max-width:800px;margin:2rem auto;padding:0 1rem}table{border-collapse:collapse}td,th{border:1px solid #bfbfbf;padding:4px 8px}</style></head><body>\n${bodyHtml}\n</body></html>`;
+  }
+  return bodyHtml;
+}
+
+function runToMarkdown(run: DocxRun): string {
+  let text = run.text;
+  if (run.bold ?? run.b) text = `**${text}**`;
+  if (run.italic ?? run.i) text = `*${text}*`;
+  if (run.underline) text = `<u>${text}</u>`;
+  return text;
+}
+
+/** Convert a DOCX (bytes, Blob, or read model) to Markdown. */
+export async function docxToMarkdown(
+  input: BytesInput | Blob | DocxDocument
+): Promise<string> {
+  const doc = await resolveDocument(input);
+  const lines: string[] = [];
+  let listIndex = 0;
+  for (const block of doc.blocks) {
+    if (block.type === "table") {
+      listIndex = 0;
+      if (block.rows.length === 0) continue;
+      const header = block.rows[0];
+      lines.push(`| ${header.map((c) => escapeXml(c).replace(/\|/g, "\\|")).join(" | ")} |`);
+      lines.push(`| ${header.map(() => "---").join(" | ")} |`);
+      for (const row of block.rows.slice(1)) {
+        lines.push(`| ${row.map((c) => escapeXml(c).replace(/\|/g, "\\|")).join(" | ")} |`);
+      }
+      lines.push("");
+    } else if (block.list) {
+      listIndex++;
+      const prefix = block.ordered ? `${listIndex}.` : "-";
+      lines.push(`${prefix} ${block.runs.map(runToMarkdown).join("")}`);
+    } else {
+      listIndex = 0;
+      const text = block.runs.map(runToMarkdown).join("");
+      const heading =
+        block.style === "Title"
+          ? 1
+          : block.style && /^Heading(\d)$/.test(block.style)
+            ? parseInt(block.style.slice(-1), 10)
+            : 0;
+      if (heading > 0) lines.push(`${"#".repeat(heading)} ${text}`);
+      else lines.push(text);
+      lines.push("");
+    }
+  }
+  return lines.join("\n").trimEnd() + "\n";
+}
+
+/** Extract plain text from a DOCX. */
+export async function docxToText(
+  input: BytesInput | Blob | DocxDocument
+): Promise<string> {
+  const doc = await resolveDocument(input);
+  return doc.text;
+}
+
+export const docx = {
+  write: writeDocx,
+  read: readDocx,
+  toText: docxToText,
+  toHtml: docxToHtml,
+  toMarkdown: docxToMarkdown,
+};
+
+export default docx;
