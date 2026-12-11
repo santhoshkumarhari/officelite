@@ -43,11 +43,11 @@ describe("CommonJS build", () => {
   });
 
   it("resolves the package by name through the require export condition", () => {
-    assertUsableApi(require("officelite"));
+    assertUsableApi(require("@officelite/officelite"));
   });
 
   it("resolves the package by name through the import export condition", async () => {
-    const ol = await import("officelite");
+    const ol = await import("@officelite/officelite");
     assertUsableApi(ol);
   });
 

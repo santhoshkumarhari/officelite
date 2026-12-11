@@ -4,7 +4,7 @@
  * One unified API over XLSX, CSV/TSV, DOCX, PPTX, PDF, XML, JSON,
  * images (PNG/SVG/JPEG) and compression (ZIP/gzip):
  *
- *   import { parse, stringify, convert, xlsx, csv } from "officelite";
+ *   import { parse, stringify, convert, xlsx, csv } from "@officelite/officelite";
  *   const wb = await parse(arrayBuffer);                 // auto-detect
  *   const buf = await stringify(rows, { format: "xlsx" });
  *   const md = await convert(docxBytes, { to: "md" });

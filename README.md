@@ -18,13 +18,13 @@ Replaces the usual pile of libraries in one install:
 - **Zero runtime dependencies.** TypeScript and Node types are dev-only.
 - **Node, browsers, Deno, Bun.** No Node built-ins in the core paths.
 - **Typed.** Full `.d.ts` generated from strict TypeScript sources.
-- **Tree-shakeable.** Every format is its own ES module (`officelite/dist/csv.js` is ≈ 9 KB); the root entry is side-effect free.
+- **Tree-shakeable.** Every format is its own ES module (`@officelite/officelite/dist/csv.js` is ≈ 9 KB); the root entry is side-effect free.
 - **Customisable everywhere:** per-call options, global `configure()`, named-style overrides, cell hooks, raw ZIP-part overrides, format plugins.
 
 ## Install
 
 ```bash
-npm install officelite
+npm install @officelite/officelite
 ```
 
 Requires Node ≥ 18 or any evergreen browser; CI covers Node 18, 20, 22, and 24.
@@ -32,7 +32,7 @@ Requires Node ≥ 18 or any evergreen browser; CI covers Node 18, 20, 22, and 24
 ## Quick start
 
 ```js
-import { parse, stringify, convert, xlsx, csv, docx } from "officelite";
+import { parse, stringify, convert, xlsx, csv, docx } from "@officelite/officelite";
 
 // Auto-detecting unified API
 const workbook = await parse(arrayBuffer);                    // xlsx | docx | pptx | pdf | csv | …
@@ -47,7 +47,7 @@ const wb   = await xlsx.read(buf, { asObjects: true });
 ### XLSX / ODS / Excel-XML (spreadsheets)
 
 ```js
-import { xlsx, ods } from "officelite";
+import { xlsx, ods } from "@officelite/officelite";
 
 const buf = xlsx.write(
   { sheets: [
@@ -81,7 +81,7 @@ value, sheet)` callbacks, and `hooks.transformCell`.
 ### CSV / TSV
 
 ```js
-import { csv } from "officelite";
+import { csv } from "@officelite/officelite";
 csv.parse("a;b\n1;2\n");                                  // delimiter auto-detected
 csv.parse(text, { header: true, dynamicTyping: true });   // objects + numbers/booleans
 csv.stringify([{ a: 1, b: 2 }]);                          // "a,b\r\n1,2"
@@ -91,7 +91,7 @@ csv.stringify(rows, { delimiter: "\t", sanitizeFormulas: true });
 ### DOCX (Word)
 
 ```js
-import { docx } from "officelite";
+import { docx } from "@officelite/officelite";
 const buf = docx.write([
   { heading: 1, text: "Quarterly Report" },
   "Revenue grew 12%.",
@@ -108,7 +108,7 @@ await docx.toText(buf);
 ### PPTX (PowerPoint)
 
 ```js
-import { pptx } from "officelite";
+import { pptx } from "@officelite/officelite";
 const buf = pptx.write(
   [
     { title: "Launch", subtitle: "Q4", bullets: ["Fast", "Tiny"] },
@@ -129,7 +129,7 @@ arrows, stars, and more.
 ### PDF
 
 ```js
-import { pdf } from "officelite";
+import { pdf } from "@officelite/officelite";
 const buf = pdf.write(["Hello", "World"], { title: "Notes", compress: true });
 const { text, pages } = await pdf.read(buf); // best-effort text extraction
 ```
@@ -137,7 +137,7 @@ const { text, pages } = await pdf.read(buf); // best-effort text extraction
 ### XML, JSON, images, compression
 
 ```js
-import { xml, image, png, compressData, decompressData } from "officelite";
+import { xml, image, png, compressData, decompressData } from "@officelite/officelite";
 
 xml.stringify([{ name: "Ada" }], { rootTag: "people", rowTag: "person" });
 await convert(xmlText, { from: "xml", to: "json" });
@@ -177,7 +177,7 @@ Four levels, from gentle to total:
 4. **Format plugins** — register or replace formats entirely:
 
 ```js
-import { registerFormat, unregisterFormat, listFormats } from "officelite";
+import { registerFormat, unregisterFormat, listFormats } from "@officelite/officelite";
 registerFormat("upper", {
   parse: async (input) => String(input).toUpperCase(),
   stringify: (data) => String(data).toUpperCase(),
@@ -188,10 +188,10 @@ registerFormat("upper", {
 ## CLI
 
 ```bash
-npx officelite convert data.csv data.xlsx
-npx officelite convert report.docx report.md
-npx officelite convert sheet.xlsx data.csv --sheet 0
-npx officelite info deck.pptx
+npx --package=@officelite/officelite officelite convert data.csv data.xlsx
+npx --package=@officelite/officelite officelite convert report.docx report.md
+npx --package=@officelite/officelite officelite convert sheet.xlsx data.csv --sheet 0
+npx --package=@officelite/officelite officelite info deck.pptx
 ```
 
 ## Browser usage
@@ -200,7 +200,7 @@ Serve the package and import the ESM build, or bundle normally:
 
 ```html
 <script type="module">
-  import { xlsx, download } from "officelite/dist/index.js";
+  import { xlsx, download } from "@officelite/officelite/dist/index.js";
   download("people.xlsx", xlsx.write([{ Name: "Ada" }]));
 </script>
 ```
@@ -217,9 +217,9 @@ Node and bundlers that resolve `require` get the CommonJS build in
 same split (`dist/cjs/index.d.ts`).
 
 ```js
-const { xlsx, csv } = require("officelite");
+const { xlsx, csv } = require("@officelite/officelite");
 const buf = xlsx.write([{ Name: "Ada" }]);
-// Deep CJS modules are available too: require("officelite/dist/cjs/csv.js")
+// Deep CJS modules are available too: require("@officelite/officelite/dist/cjs/csv.js")
 ```
 
 ### Script-tag bundles (no modules)
@@ -288,7 +288,7 @@ names are never used as filesystem paths.
 
 Unminified ESM in `dist/*.js` totals ≈ 325 KB across all formats, with a
 ≈ 301 KB CommonJS twin in `dist/cjs/`; import only what you need
-(`officelite/dist/csv.js` ≈ 9 KB, `dist/zip.js` ≈ 26 KB). The single-file
+(`@officelite/officelite/dist/csv.js` ≈ 9 KB, `dist/zip.js` ≈ 26 KB). The single-file
 browser bundles are ≈ 280 KB (IIFE) and ≈ 265 KB (UMD) unminified, and the
 packed tarball (dist + bin + README) is ≈ 433 KB. Size budgets for each
 artefact are enforced by `scripts/check-size.mjs` during every build, so

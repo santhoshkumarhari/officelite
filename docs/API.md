@@ -9,11 +9,11 @@ the namespaces: `xlsx`, `csv`, `docx`, `pptx`, `pdf`, `ods`, `excelXml`,
 
 ## Package entry points
 
-- **ESM:** `import { xlsx } from "officelite"` resolves to `dist/index.js`
+- **ESM:** `import { xlsx } from "@officelite/officelite"` resolves to `dist/index.js`
   with types in `dist/index.d.ts`; deep imports such as
-  `officelite/dist/csv.js` resolve to the matching file in `dist/`.
+  `@officelite/officelite/dist/csv.js` resolve to the matching file in `dist/`.
   ESM files carry source maps (`dist/*.js.map`).
-- **CommonJS:** `require("officelite")` resolves to `dist/cjs/index.js`
+- **CommonJS:** `require("@officelite/officelite")` resolves to `dist/cjs/index.js`
   with types in `dist/cjs/index.d.ts`; deep modules live in
   `dist/cjs/*.js`. The CJS twin has no source maps of its own — the ESM
   maps cover the same code.
@@ -197,7 +197,7 @@ qualified and local names). Helpers: `xml.escape`, `xml.escapeAttr`,
 `xml.fromData(data, {rootTag, rowTag})` (rows/objects → XML),
 `xml.toObject(node)` (node → plain object). Low level in `zip` namespace
 exports: `parseXml`, `textContent`, `elem`, `raw` building blocks are
-available from `officelite/dist/xml.js`.
+available from `@officelite/officelite/dist/xml.js`.
 
 ## Images — `png.decode/encode`, `gif.decode`, `svg.parse/write/table`, `image.*`
 

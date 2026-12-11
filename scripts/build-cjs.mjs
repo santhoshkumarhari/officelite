@@ -11,7 +11,7 @@
  * same code, and a second map set would only grow the published tarball.
  *   dist/cjs/package.json  { "type": "commonjs" } marker for Node resolution
  * The ESM files stay at dist/*.js, so documented deep imports such as
- * "officelite/dist/csv.js" keep working unchanged.
+ * "@officelite/officelite/dist/csv.js" keep working unchanged.
  */
 import { build } from "esbuild";
 import { copyFile, mkdir, readdir, rm, writeFile } from "node:fs/promises";

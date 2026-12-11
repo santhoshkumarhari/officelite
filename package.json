@@ -1,5 +1,5 @@
 {
-  "name": "officelite",
+  "name": "@officelite/officelite",
   "version": "0.1.0",
   "description": "Lightweight zero-dependency office file toolkit: read/write XLSX, DOCX, PPTX, PDF, CSV, XML and images in Node and browsers.",
   "license": "MIT",
