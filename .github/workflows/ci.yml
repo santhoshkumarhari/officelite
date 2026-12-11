@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18, 20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+      - run: npm ci
+      # npm test runs the full build (ESM + CJS + browser bundles + size
+      # budgets) and then the node:test suites, including packaging tests.
+      - run: npm test
+      # Package-shape checks run once, on Node 22. attw checks the root entry
+      # strictly (all resolvers green). The UMD bundle subpath is excluded in
+      # the check:package script: esbuild's CJS bundle assigns exports
+      # dynamically, which trips attw's node16 named-exports rule, and node10
+      # ignores types conditions on subpaths. The bundles themselves are
+      # covered at runtime by test/packaging.test.mjs on every Node version.
+      - name: Package shape checks
+        if: matrix.node-version == 22
+        run: npm run check:package

@@ -315,8 +315,16 @@ export async function readOds(
       freeze: null;
       dimension: null;
       columns: never[];
+      comments: never[];
+      images: never[];
+      charts: never[];
+      hyperlinks: never[];
+      dataValidations: never[];
       data?: Array<Record<string, unknown>>;
-    } = { name, rows: dense, merges: [], freeze: null, dimension: null, columns: [] };
+    } = {
+      name, rows: dense, merges: [], freeze: null, dimension: null, columns: [],
+      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [],
+    };
     if (options.asObjects) {
       result.data = rowsToObjects(
         dense,
@@ -326,7 +334,7 @@ export async function readOds(
     return result;
   });
 
-  return { sheetNames, sheets, props: {} };
+  return { sheetNames, sheets, charts: [], props: {} };
 }
 
 /* ------------------------------------------------------------------ */
@@ -437,9 +445,12 @@ export async function readExcelXml(
       for (let c = 0; c < row.length; c++) out[c] = row[c] ?? null;
       return out;
     });
-    return { name, rows: dense, merges: [] as string[], freeze: null, dimension: null, columns: [] };
+    return {
+      name, rows: dense, merges: [] as string[], freeze: null, dimension: null, columns: [],
+      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [],
+    };
   });
-  return { sheetNames: sheets.map((s) => s.name), sheets, props: {} };
+  return { sheetNames: sheets.map((s) => s.name), sheets, charts: [], props: {} };
 }
 
 export const ods = {

@@ -251,19 +251,49 @@ function objectsToRows(
 
 /**
  * Serialise rows (array-of-arrays or array-of-objects) to CSV text.
+ *
+ * `rows` may also be any sync iterable (e.g. a generator paging a database).
+ * Iterable input is consumed lazily row by row; for object rows without
+ * explicit `fields`, the header comes from the first row's keys only
+ * (array input keeps the full extra-key scan).
  */
 export function stringifyCsv(
-  rows: unknown[],
+  rows: unknown[] | Iterable<unknown>,
   options: CsvStringifyOptions = {}
 ): string {
   const opts: CsvStringifyOptions = { delimiter: ",", ...options };
-  const table = objectsToRows(rows || [], opts);
   const eol = opts.eol ?? "\r\n";
-  return table
-    .map((row: unknown[]) =>
-      row.map((value: unknown) => escapeField(value, opts)).join(opts.delimiter ?? ",")
-    )
-    .join(eol);
+  const delimiter = opts.delimiter ?? ",";
+  const line = (row: unknown[]): string =>
+    row.map((value: unknown) => escapeField(value, opts)).join(delimiter);
+
+  if (Array.isArray(rows)) {
+    return objectsToRows(rows || [], opts).map(line).join(eol);
+  }
+
+  const lines: string[] = [];
+  let fields: string[] | null = null;
+  let first = true;
+  for (const item of rows || []) {
+    if (first) {
+      first = false;
+      const isObjectRow = item != null && typeof item === "object" && !Array.isArray(item);
+      if (isObjectRow) {
+        const obj = item as Record<string, unknown>;
+        fields = options.fields ? [...options.fields] : Object.keys(obj || {});
+        if (options.header !== false) lines.push(line(fields));
+        lines.push(line(fields.map((f) => obj?.[f])));
+        continue;
+      }
+    }
+    if (fields) {
+      const obj = item as Record<string, unknown> | null;
+      lines.push(line(fields.map((f) => obj?.[f])));
+    } else {
+      lines.push(line(Array.isArray(item) ? item : [item]));
+    }
+  }
+  return lines.join(eol);
 }
 
 /** Convenience: parse with headers as objects. */

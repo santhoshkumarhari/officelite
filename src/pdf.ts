@@ -51,9 +51,31 @@ export interface PdfReadOptions {
   [key: string]: unknown;
 }
 
+export interface PdfImageInfo {
+  /** Object number of the image XObject. */
+  object: number;
+  width?: number;
+  height?: number;
+  /** Named color space (e.g. "DeviceRGB"); omitted for array color spaces. */
+  colorSpace?: string;
+  bitsPerComponent?: number;
+  filter?: string;
+}
+
+export interface PdfAnnotation {
+  /** Object number of the annotation. */
+  object: number;
+  /** Annotation subtype, e.g. "Text", "Link", "FreeText". */
+  type: string;
+  contents?: string;
+  title?: string;
+}
+
 export interface PdfDocument {
   text: string;
   pages: string[];
+  images: PdfImageInfo[];
+  annotations: PdfAnnotation[];
 }
 
 const NAMED_COLORS: Record<string, [number, number, number]> = {
@@ -435,20 +457,135 @@ function decodePdfStringLiteral(raw: string): string {
   return out;
 }
 
-function extractTextFromContent(content: string): string {
+function hexToBytes(hex: string): number[] {
+  const clean = hex.replace(/[\s<>]/g, "");
+  const padded = clean.length % 2 === 0 ? clean : clean + "0";
+  const bytes: number[] = [];
+  for (let i = 0; i < padded.length; i += 2) {
+    bytes.push(parseInt(padded.slice(i, i + 2), 16));
+  }
+  return bytes;
+}
+
+function utf16beFromBytes(bytes: number[]): string {
+  let out = "";
+  for (let i = 0; i + 1 < bytes.length; i += 2) {
+    out += String.fromCharCode((bytes[i] << 8) | bytes[i + 1]);
+  }
+  if (bytes.length % 2 === 1) out += String.fromCharCode(bytes[bytes.length - 1]);
+  return out;
+}
+
+function decodePdfHexString(hex: string): string {
+  const bytes = hexToBytes(hex);
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    // UTF-16BE with byte-order mark (common for metadata strings).
+    return utf16beFromBytes(bytes.slice(2));
+  }
+  return bytes.map((b) => String.fromCharCode(b)).join("");
+}
+
+type PdfCMap = Map<number, string>;
+
+function parseCMap(text: string): PdfCMap {
+  const map: PdfCMap = new Map();
+  for (const block of text.matchAll(/beginbfchar([\s\S]*?)endbfchar/g)) {
+    for (const pair of block[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g)) {
+      map.set(parseInt(pair[1], 16), utf16beFromBytes(hexToBytes(pair[2])));
+    }
+  }
+  for (const block of text.matchAll(/beginbfrange([\s\S]*?)endbfrange/g)) {
+    for (const line of block[1].split(/\r?\n/)) {
+      const arrayMatch = line.match(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*\[([^\]]*)\]/);
+      if (arrayMatch) {
+        const lo = parseInt(arrayMatch[1], 16);
+        const dsts = [...arrayMatch[3].matchAll(/<([0-9a-fA-F]+)>/g)].map((x) => x[1]);
+        dsts.forEach((d, i) => map.set(lo + i, utf16beFromBytes(hexToBytes(d))));
+        continue;
+      }
+      const rangeMatch = line.match(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/);
+      if (rangeMatch) {
+        const lo = parseInt(rangeMatch[1], 16);
+        const hi = parseInt(rangeMatch[2], 16);
+        const dst = parseInt(rangeMatch[3], 16);
+        let byteLen = Math.max(2, Math.ceil(rangeMatch[3].length / 2));
+        if (byteLen % 2 === 1) byteLen++;
+        for (let c = lo; c <= hi; c++) {
+          const v = dst + (c - lo);
+          const bytes: number[] = [];
+          for (let shift = (byteLen - 1) * 8; shift >= 0; shift -= 8) {
+            bytes.push((v >>> shift) & 0xff);
+          }
+          map.set(c, utf16beFromBytes(bytes));
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function decodeBytesWithCmap(bytes: number[], cmap: PdfCMap | null): string {
+  if (!cmap) return bytes.map((b) => String.fromCharCode(b)).join("");
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 2) {
+    if (i + 1 >= bytes.length) {
+      out += String.fromCharCode(bytes[i]);
+      break;
+    }
+    const code = (bytes[i] << 8) | bytes[i + 1];
+    const mapped = cmap.get(code);
+    if (mapped !== undefined) out += mapped;
+    else if (code < 128) out += String.fromCharCode(code);
+    else out += String.fromCharCode(bytes[i], bytes[i + 1]);
+  }
+  return out;
+}
+
+function pdfStringTokenText(token: string): string {
+  if (token.startsWith("<")) return decodePdfHexString(token);
+  return decodePdfStringLiteral(token.slice(1, -1));
+}
+
+function pdfStringTokenBytes(token: string): number[] {
+  if (token.startsWith("<")) return hexToBytes(token);
+  const decoded = decodePdfStringLiteral(token.slice(1, -1));
+  const bytes: number[] = [];
+  for (let i = 0; i < decoded.length; i++) bytes.push(decoded.charCodeAt(i) & 0xff);
+  return bytes;
+}
+
+function extractTextFromContent(
+  content: string,
+  fonts?: Map<string, PdfCMap> | null,
+  fallbackCmap?: PdfCMap | null
+): string {
   let text = "";
+  let currentCmap: PdfCMap | null = fallbackCmap ?? null;
   const tokenRe =
-    /\((?:\\.|[^()\\])*\)|TJ|Tj|\bT\*|\bTd\b|\bTD\b|\bBT\b|\bET\b|\[(?:[^\[\]]|\((?:\\.|[^()\\])*\))*\]/g;
+    /\/[A-Za-z0-9]+\s+[\d.]+\s+Tf|\((?:\\.|[^()\\])*\)|<[0-9a-fA-F\s]+>|TJ|Tj|'|\"|\bT\*|\bTd\b|\bTD\b|\bBT\b|\bET\b|\[(?:[^\[\]]|\((?:\\.|[^()\\])*\)|<[0-9a-fA-F\s]+>)*\]/g;
   let match: RegExpExecArray | null;
   let lastWasText = false;
   while ((match = tokenRe.exec(content))) {
     const token = match[0];
-    if (token.startsWith("(")) {
-      text += decodePdfStringLiteral(token.slice(1, -1));
+    if (token.endsWith("Tf")) {
+      const nameMatch = token.match(/^\/([A-Za-z0-9]+)/);
+      const name = nameMatch ? nameMatch[1] : "";
+      currentCmap = fonts?.get(name) ?? fallbackCmap ?? null;
+    } else if (token.startsWith("(") || token.startsWith("<")) {
+      text += currentCmap
+        ? decodeBytesWithCmap(pdfStringTokenBytes(token), currentCmap)
+        : pdfStringTokenText(token);
       lastWasText = true;
+    } else if (token === "'" || token === '"') {
+      if (!text.endsWith("\n")) text += "\n";
+      lastWasText = false;
     } else if (token.startsWith("[")) {
-      const strings = token.match(/\((?:\\.|[^()\\])*\)/g) || [];
-      for (const s of strings) text += decodePdfStringLiteral(s.slice(1, -1));
+      const strings = token.match(/\((?:\\.|[^()\\])*\)|<[0-9a-fA-F\s]+>/g) || [];
+      for (const s of strings) {
+        text += currentCmap
+          ? decodeBytesWithCmap(pdfStringTokenBytes(s), currentCmap)
+          : pdfStringTokenText(s);
+      }
       lastWasText = true;
     } else if (token === "T*" || token === "Td" || token === "TD") {
       if (lastWasText && !text.endsWith("\n")) text += "\n";
@@ -507,6 +644,122 @@ function extractStreams(
   return streams;
 }
 
+function intField(dict: string, name: string): number | undefined {
+  const m = dict.match(new RegExp(`/\\b${name}\\s+(-?\\d+)`));
+  if (!m) return undefined;
+  const n = parseInt(m[1], 10);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function nameField(dict: string, name: string): string | undefined {
+  const m = dict.match(new RegExp(`/${name}\\s*(?:\\[\\s*)?\\/([A-Za-z0-9]+)`));
+  return m ? m[1] : undefined;
+}
+
+function extractPdfImages(latin: string): PdfImageInfo[] {
+  const images: PdfImageInfo[] = [];
+  const objRe = /(\d+)\s+0\s+obj/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(latin))) {
+    const dictEnd = latin.indexOf(">>", m.index);
+    if (dictEnd === -1) continue;
+    const dict = latin.slice(m.index, dictEnd);
+    if (!/\/Subtype\s*\/Image\b/.test(dict)) continue;
+    const info: PdfImageInfo = { object: parseInt(m[1], 10) };
+    const width = intField(dict, "Width");
+    if (width !== undefined) info.width = width;
+    const height = intField(dict, "Height");
+    if (height !== undefined) info.height = height;
+    const colorSpace = nameField(dict, "ColorSpace");
+    if (colorSpace) info.colorSpace = colorSpace;
+    const bits = intField(dict, "BitsPerComponent");
+    if (bits !== undefined) info.bitsPerComponent = bits;
+    const filter = nameField(dict, "Filter");
+    if (filter) info.filter = filter;
+    images.push(info);
+  }
+  return images;
+}
+
+function pdfDictString(dict: string, name: string): string | undefined {
+  const literal = dict.match(new RegExp(`/${name}\\s*\\(((?:\\\\.|[^()\\\\])*)\\)`));
+  if (literal) return decodePdfStringLiteral(literal[1]);
+  const hex = dict.match(new RegExp(`/${name}\\s*<([0-9a-fA-F\\s]+)>`));
+  if (hex) return decodePdfHexString(hex[1]);
+  return undefined;
+}
+
+const ANNOT_SUBTYPES = new Set([
+  "Text", "Link", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine",
+  "Highlight", "Underline", "Squiggly", "StrikeOut", "Stamp", "Caret", "Ink",
+  "Popup", "FileAttachment", "Sound", "Movie", "Widget", "Screen", "PrinterMark",
+  "TrapNet", "Watermark", "3D", "Redact", "Projection", "RichMedia",
+]);
+
+function extractPdfAnnotations(latin: string): PdfAnnotation[] {
+  const annotations: PdfAnnotation[] = [];
+  const objRe = /(\d+)\s+0\s+obj([\s\S]*?)endobj/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(latin))) {
+    const body = m[2];
+    const subtypeMatch = body.match(/\/Subtype\s*\/([A-Za-z0-9]+)/);
+    if (!subtypeMatch || !ANNOT_SUBTYPES.has(subtypeMatch[1])) continue;
+    if (!/\/Type\s*\/Annot\b/.test(body) && !/\/Contents\b/.test(body) && subtypeMatch[1] !== "Link") {
+      continue;
+    }
+    const annotation: PdfAnnotation = {
+      object: parseInt(m[1], 10),
+      type: subtypeMatch[1],
+    };
+    const contents = pdfDictString(body, "Contents");
+    if (contents) annotation.contents = contents;
+    const title = pdfDictString(body, "Title");
+    if (title) annotation.title = title;
+    annotations.push(annotation);
+  }
+  return annotations;
+}
+
+function buildFontCmaps(latin: string, streams: Map<number, string>): Map<number, PdfCMap> {
+  const byFont = new Map<number, PdfCMap>();
+  const objRe = /(\d+)\s+0\s+obj([\s\S]*?)endobj/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(latin))) {
+    const tu = m[2].match(/\/ToUnicode\s+(\d+)\s+0\s+R/);
+    if (!tu) continue;
+    const cmapText = streams.get(parseInt(tu[1], 10));
+    if (cmapText && cmapText.includes("beginbf")) {
+      byFont.set(parseInt(m[1], 10), parseCMap(cmapText));
+    }
+  }
+  return byFont;
+}
+
+function pageFontMaps(
+  pageBody: string,
+  objBody: (num: number) => string,
+  cmapByFont: Map<number, PdfCMap>
+): Map<string, PdfCMap> {
+  const fonts = new Map<string, PdfCMap>();
+  if (cmapByFont.size === 0) return fonts;
+  let fontDictText = "";
+  const inline = pageBody.match(/\/Font\s*<<([\s\S]*?)>>/);
+  const indirect = pageBody.match(/\/Font\s+(\d+)\s+0\s+R/);
+  if (inline) {
+    fontDictText = inline[1];
+  } else if (indirect) {
+    const body = objBody(parseInt(indirect[1], 10));
+    const dictMatch = body.match(/<<([\s\S]*?)>>/);
+    fontDictText = dictMatch ? dictMatch[1] : body;
+  }
+  if (!fontDictText) return fonts;
+  for (const m of fontDictText.matchAll(/\/([A-Za-z0-9]+)\s+(\d+)\s+0\s+R/g)) {
+    const cmap = cmapByFont.get(parseInt(m[2], 10));
+    if (cmap) fonts.set(m[1], cmap);
+  }
+  return fonts;
+}
+
 /**
  * Extract text from a PDF (best effort).
  */
@@ -537,6 +790,10 @@ export async function readPdf(
     return mm ? mm[1] : "";
   };
 
+  const cmapByFont = buildFontCmaps(latin, streams);
+  const distinctCmaps = new Set(cmapByFont.values());
+  const fallbackCmap = distinctCmaps.size === 1 ? [...distinctCmaps][0] : null;
+
   if (pageObjNums.length > 0) {
     for (const pageNum of pageObjNums) {
       const body = objBody(pageNum);
@@ -549,21 +806,27 @@ export async function readPdf(
         let am: RegExpExecArray | null;
         while ((am = arrRe.exec(arrayMatch[1]))) contentsRefs.push(parseInt(am[1], 10));
       }
+      const fontMaps = pageFontMaps(body, objBody, cmapByFont);
       const pageText = contentsRefs
         .map((ref) => streams.get(ref) || "")
-        .map(extractTextFromContent)
+        .map((content) => extractTextFromContent(content, fontMaps, fallbackCmap))
         .filter((t) => t !== "")
         .join("\n");
       pages.push(pageText);
     }
   } else {
     for (const content of streams.values()) {
-      const t = extractTextFromContent(content);
+      const t = extractTextFromContent(content, null, fallbackCmap);
       if (t !== "") pages.push(t);
     }
   }
 
-  return { text: pages.join("\n\n"), pages };
+  return {
+    text: pages.join("\n\n"),
+    pages,
+    images: extractPdfImages(latin),
+    annotations: extractPdfAnnotations(latin),
+  };
 }
 
 /** Extract plain text from a PDF. */

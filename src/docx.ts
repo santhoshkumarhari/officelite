@@ -41,6 +41,20 @@ export interface DocxRun {
   color?: string;
   size?: number;
   font?: string;
+  /** Footnote id to reference at this run (see write option `footnotes`). */
+  footnote?: string | number;
+  /** Endnote id to reference at this run (see write option `endnotes`). */
+  endnote?: string | number;
+  [key: string]: unknown;
+}
+
+export interface DocxNoteInput {
+  /** Note id; auto-assigned from 2 when omitted (0/1 are separators). */
+  id?: string | number;
+  /** Plain text (newline-split paragraphs). */
+  text?: string;
+  /** Formatted blocks. */
+  blocks?: DocxBlockInput[];
   [key: string]: unknown;
 }
 
@@ -84,12 +98,31 @@ export type DocxBlockInput =
       [key: string]: unknown;
     };
 
+/**
+ * Header/footer input. A string is one part (newline-split paragraphs);
+ * a string array is one plain-text part per entry; a block array or
+ * `{ blocks }` object is a single formatted part.
+ */
+export type DocxSectionPartInput =
+  | string
+  | DocxBlockInput
+  | DocxBlockInput[]
+  | { blocks: DocxBlockInput[] };
+
 export interface DocxWriteOptions {
   title?: string;
   creator?: string;
   pageSize?: "Letter" | "A4" | { width: number; height: number };
   margins?: { top?: number; right?: number; bottom?: number; left?: number };
   styles?: Record<string, DocxParagraphStyle>;
+  /** Header parts (default reference). See DocxSectionPartInput. */
+  headers?: DocxSectionPartInput | DocxSectionPartInput[];
+  /** Footer parts (default reference). See DocxSectionPartInput. */
+  footers?: DocxSectionPartInput | DocxSectionPartInput[];
+  /** Footnotes; reference them from runs via `{ text: "", footnote: id }`. */
+  footnotes?: DocxNoteInput[];
+  /** Endnotes; reference them from runs via `{ text: "", endnote: id }`. */
+  endnotes?: DocxNoteInput[];
   compression?: string;
   parts?: Record<string, string | Uint8Array | null>;
   onBeforeWrite?: (parts: Record<string, string | Uint8Array | null>) => void;
@@ -117,9 +150,20 @@ export interface DocxReadTable {
 
 export type DocxReadBlock = DocxReadParagraph | DocxReadTable;
 
+export interface DocxNote {
+  id: string;
+  text: string;
+}
+
 export interface DocxDocument {
   blocks: DocxReadBlock[];
   text: string;
+  /** Header part texts, in part order. Empty when the file has no headers. */
+  headers: string[];
+  /** Footer part texts, in part order. Empty when the file has no footers. */
+  footers: string[];
+  footnotes: DocxNote[];
+  endnotes: DocxNote[];
 }
 
 type NormalizedRun = Required<
@@ -269,7 +313,15 @@ function runPrXml(run: NormalizedRun): string {
 }
 
 function runXml(run: NormalizedRun): string {
-  return elem("w:r", null, raw(runPrXml(run) + elem("w:t", { "xml:space": "preserve" }, raw(escapeXml(run.text)))));
+  let content = "";
+  if (run.footnote != null) {
+    content += elem("w:footnoteReference", { "w:id": String(run.footnote) });
+  }
+  if (run.endnote != null) {
+    content += elem("w:endnoteReference", { "w:id": String(run.endnote) });
+  }
+  content += elem("w:t", { "xml:space": "preserve" }, raw(escapeXml(run.text)));
+  return elem("w:r", null, raw(runPrXml(run) + content));
 }
 
 function paragraphXml(block: Extract<NormalizedBlock, { kind: "paragraph" }>): string {
@@ -542,6 +594,126 @@ function applyParts(
   if (typeof options.onBeforeWrite === "function") options.onBeforeWrite(parts);
 }
 
+function blocksToXml(blocks: NormalizedBlock[], contentWidthTwips: number): string[] {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    if (block.kind === "paragraph") {
+      parts.push(paragraphXml(block));
+    } else if (block.kind === "list") {
+      const numId = block.ordered ? 2 : 1;
+      for (const item of block.items) parts.push(listParagraphXml(item, numId));
+    } else if (block.kind === "table") {
+      parts.push(tableXml(block, contentWidthTwips));
+    } else if (block.kind === "pageBreak") {
+      parts.push(
+        elem("w:p", null, raw(elem("w:r", null, raw(elem("w:br", { "w:type": "page" })))))
+      );
+    } else if (block.kind === "spacer") {
+      for (let i = 0; i < block.count; i++) parts.push(elem("w:p", null));
+    }
+  }
+  return parts;
+}
+
+function normalizeSectionParts(
+  value: DocxSectionPartInput | DocxSectionPartInput[] | undefined
+): NormalizedBlock[][] {
+  if (value == null) return [];
+  const fromText = (text: string): NormalizedBlock[] =>
+    normalizeBlocks(text.split("\n").filter((line) => line !== ""));
+  if (typeof value === "string") return [fromText(value)];
+  if (Array.isArray(value)) {
+    if (value.length > 0 && value.every((v) => typeof v === "string")) {
+      return (value as string[]).map(fromText);
+    }
+    // Entries that are { blocks } objects are separate parts; anything else
+    // (block objects, mixed arrays) is one part's block list.
+    if (
+      value.length > 0 &&
+      value.every((v) => isPlainObject(v) && Array.isArray((v as { blocks?: unknown }).blocks))
+    ) {
+      return value.map((v) => normalizeBlocks(v));
+    }
+    return [normalizeBlocks(value)];
+  }
+  return [normalizeBlocks(value)];
+}
+
+interface NormalizedNote {
+  id: string;
+  blocks: NormalizedBlock[];
+}
+
+function normalizeNotes(input: unknown): NormalizedNote[] {
+  if (!Array.isArray(input)) return [];
+  const entries: Array<{ id?: string; blocks: NormalizedBlock[] }> = [];
+  for (const item of input) {
+    if (typeof item === "string") {
+      entries.push({ blocks: normalizeBlocks(item.split("\n").filter((l) => l !== "")) });
+    } else if (isPlainObject(item)) {
+      const blocks = Array.isArray((item as DocxNoteInput).blocks)
+        ? normalizeBlocks((item as DocxNoteInput).blocks)
+        : normalizeBlocks(String((item as DocxNoteInput).text ?? "").split("\n").filter((l) => l !== ""));
+      entries.push({
+        id: (item as DocxNoteInput).id != null ? String((item as DocxNoteInput).id) : undefined,
+        blocks,
+      });
+    }
+  }
+  const used = new Set(entries.map((e) => e.id).filter((v): v is string => Boolean(v)));
+  let next = 2;
+  return entries.map((e) => {
+    if (e.id) return { id: e.id, blocks: e.blocks };
+    while (used.has(String(next))) next++;
+    const id = String(next++);
+    used.add(id);
+    return { id, blocks: e.blocks };
+  });
+}
+
+function notesPartXml(
+  rootName: "w:footnotes" | "w:endnotes",
+  itemName: "w:footnote" | "w:endnote",
+  notes: NormalizedNote[],
+  contentWidthTwips: number
+): string {
+  const usedIds = new Set(notes.map((n) => n.id));
+  const separatorXml = (id: string, type: string, inner: string): string =>
+    usedIds.has(id)
+      ? ""
+      : elem(
+          itemName,
+          { "w:type": type, "w:id": id },
+          raw(elem("w:p", null, raw(elem("w:r", null, raw(elem(inner, null))))))
+        );
+  const items = notes
+    .map((n) =>
+      elem(itemName, { "w:id": n.id }, raw(blocksToXml(n.blocks, contentWidthTwips).join("")))
+    )
+    .join("");
+  return elem(
+    rootName,
+    { "xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main" },
+    raw(
+      separatorXml("0", "separator", "w:separator") +
+        separatorXml("1", "continuationSeparator", "w:continuationSeparator") +
+        items
+    )
+  );
+}
+
+function sectionPartXml(
+  rootName: "w:hdr" | "w:ftr",
+  blocks: NormalizedBlock[],
+  contentWidthTwips: number
+): string {
+  return elem(
+    rootName,
+    { "xmlns:w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main" },
+    raw(blocksToXml(blocks, contentWidthTwips).join(""))
+  );
+}
+
 /**
  * Write a DOCX file from blocks or a document object.
  * @returns {Uint8Array}
@@ -555,29 +727,48 @@ export function writeDocx(
   const page = pageSetup(options);
   const contentWidthTwips = page.widthTwips - page.marginLeft - page.marginRight;
 
-  const bodyParts: string[] = [];
-  for (const block of blocks) {
-    if (block.kind === "paragraph") {
-      bodyParts.push(paragraphXml(block));
-    } else if (block.kind === "list") {
-      const numId = block.ordered ? 2 : 1;
-      for (const item of block.items) bodyParts.push(listParagraphXml(item, numId));
-    } else if (block.kind === "table") {
-      bodyParts.push(tableXml(block, contentWidthTwips));
-    } else if (block.kind === "pageBreak") {
-      bodyParts.push(
-        elem("w:p", null, raw(elem("w:r", null, raw(elem("w:br", { "w:type": "page" })))))
-      );
-    } else if (block.kind === "spacer") {
-      for (let i = 0; i < block.count; i++) bodyParts.push(elem("w:p", null));
-    }
+  const bodyParts = blocksToXml(blocks, contentWidthTwips);
+
+  const headerBlocksList = normalizeSectionParts(options.headers);
+  const footerBlocksList = normalizeSectionParts(options.footers);
+  let nextRelId = 3;
+  const headerRefs: Array<{ id: string; part: string; xml: string }> = [];
+  for (const [idx, partBlocks] of headerBlocksList.entries()) {
+    const part = `word/header${idx + 1}.xml`;
+    headerRefs.push({
+      id: `rId${nextRelId++}`,
+      part,
+      xml: XML_DECL + sectionPartXml("w:hdr", partBlocks, contentWidthTwips),
+    });
   }
+  const footerRefs: Array<{ id: string; part: string; xml: string }> = [];
+  for (const [idx, partBlocks] of footerBlocksList.entries()) {
+    const part = `word/footer${idx + 1}.xml`;
+    footerRefs.push({
+      id: `rId${nextRelId++}`,
+      part,
+      xml: XML_DECL + sectionPartXml("w:ftr", partBlocks, contentWidthTwips),
+    });
+  }
+  const footnotes = normalizeNotes(options.footnotes);
+  const endnotes = normalizeNotes(options.endnotes);
+  const footnotesRelId = footnotes.length > 0 ? `rId${nextRelId++}` : null;
+  const endnotesRelId = endnotes.length > 0 ? `rId${nextRelId++}` : null;
+
+  const sectionRefsXml =
+    headerRefs
+      .map((r) => elem("w:headerReference", { "w:type": "default", "r:id": r.id }))
+      .join("") +
+    footerRefs
+      .map((r) => elem("w:footerReference", { "w:type": "default", "r:id": r.id }))
+      .join("");
 
   const sectPr = elem(
     "w:sectPr",
     null,
     raw(
-      elem("w:pgSz", { "w:w": String(page.widthTwips), "w:h": String(page.heightTwips) }) +
+      sectionRefsXml +
+        elem("w:pgSz", { "w:w": String(page.widthTwips), "w:h": String(page.heightTwips) }) +
         elem("w:pgMar", {
           "w:top": String(page.marginTop),
           "w:right": String(page.marginRight),
@@ -614,6 +805,34 @@ export function writeDocx(
           elem("Override", { PartName: "/word/document.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml" }) +
           elem("Override", { PartName: "/word/styles.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml" }) +
           elem("Override", { PartName: "/word/numbering.xml", ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml" }) +
+          headerRefs
+            .map((r, i) =>
+              elem("Override", {
+                PartName: `/word/header${i + 1}.xml`,
+                ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml",
+              })
+            )
+            .join("") +
+          footerRefs
+            .map((r, i) =>
+              elem("Override", {
+                PartName: `/word/footer${i + 1}.xml`,
+                ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml",
+              })
+            )
+            .join("") +
+          (footnotesRelId
+            ? elem("Override", {
+                PartName: "/word/footnotes.xml",
+                ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+              })
+            : "") +
+          (endnotesRelId
+            ? elem("Override", {
+                PartName: "/word/endnotes.xml",
+                ContentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.endnotes+xml",
+              })
+            : "") +
           elem("Override", { PartName: "/docProps/core.xml", ContentType: "application/vnd.openxmlformats-package.core-properties+xml" })
       )
     );
@@ -636,7 +855,39 @@ export function writeDocx(
       { xmlns: "http://schemas.openxmlformats.org/package/2006/relationships" },
       raw(
         elem("Relationship", { Id: "rId1", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles", Target: "styles.xml" }) +
-          elem("Relationship", { Id: "rId2", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering", Target: "numbering.xml" })
+          elem("Relationship", { Id: "rId2", Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering", Target: "numbering.xml" }) +
+          headerRefs
+            .map((r, i) =>
+              elem("Relationship", {
+                Id: r.id,
+                Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header",
+                Target: `header${i + 1}.xml`,
+              })
+            )
+            .join("") +
+          footerRefs
+            .map((r, i) =>
+              elem("Relationship", {
+                Id: r.id,
+                Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer",
+                Target: `footer${i + 1}.xml`,
+              })
+            )
+            .join("") +
+          (footnotesRelId
+            ? elem("Relationship", {
+                Id: footnotesRelId,
+                Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+                Target: "footnotes.xml",
+              })
+            : "") +
+          (endnotesRelId
+            ? elem("Relationship", {
+                Id: endnotesRelId,
+                Type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes",
+                Target: "endnotes.xml",
+              })
+            : "")
       )
     );
 
@@ -649,6 +900,16 @@ export function writeDocx(
     "word/numbering.xml": numberingXml(),
     "word/_rels/document.xml.rels": documentRels,
   };
+  for (const r of headerRefs) parts[r.part] = r.xml;
+  for (const r of footerRefs) parts[r.part] = r.xml;
+  if (footnotesRelId) {
+    parts["word/footnotes.xml"] =
+      XML_DECL + notesPartXml("w:footnotes", "w:footnote", footnotes, contentWidthTwips);
+  }
+  if (endnotesRelId) {
+    parts["word/endnotes.xml"] =
+      XML_DECL + notesPartXml("w:endnotes", "w:endnote", endnotes, contentWidthTwips);
+  }
   applyParts(parts, options);
   const partList = Object.entries(parts)
     .filter(([, content]) => content != null)
@@ -754,8 +1015,60 @@ function tableFromNode(tblNode: XmlNode, numbering: Map<number, boolean>): DocxR
   return { type: "table", rows };
 }
 
+function partTextFromRoot(root: XmlNode, numbering: Map<number, boolean>): string {
+  const lines: string[] = [];
+  for (const node of root.children) {
+    if (node.local === "p") lines.push(paragraphFromNode(node, numbering).text);
+    else if (node.local === "tbl") {
+      for (const row of tableFromNode(node, numbering).rows) lines.push(row.join("\t"));
+    }
+  }
+  return lines.filter((l) => l !== "").join("\n");
+}
+
+function readHeaderFooterParts(
+  files: Map<string, Uint8Array>,
+  kind: "header" | "footer",
+  numbering: Map<number, boolean>
+): string[] {
+  const pattern = new RegExp(`^word/${kind}\\d*\\.xml$`);
+  const names = [...files.keys()].filter((n) => pattern.test(n)).sort();
+  const texts: string[] = [];
+  for (const name of names) {
+    const text = zipGetText(files, name);
+    if (!text) continue;
+    const partText = partTextFromRoot(parseXml(text), numbering);
+    if (partText !== "") texts.push(partText);
+  }
+  return texts;
+}
+
+function readNotesPart(
+  files: Map<string, Uint8Array>,
+  part: string,
+  itemLocal: string,
+  numbering: Map<number, boolean>
+): DocxNote[] {
+  const text = zipGetText(files, part);
+  if (!text) return [];
+  const root = parseXml(text);
+  const notes: DocxNote[] = [];
+  for (const item of childrenOf(root, itemLocal)) {
+    const kind = item.attrs.type || "";
+    if (kind === "separator" || kind === "continuationSeparator" || kind === "continuationNotice") {
+      continue;
+    }
+    const lines: string[] = [];
+    for (const p of childrenOf(item, "p")) {
+      lines.push(paragraphFromNode(p, numbering).text);
+    }
+    notes.push({ id: item.attrs.id || "", text: lines.filter((l) => l !== "").join("\n") });
+  }
+  return notes;
+}
+
 /**
- * Read a DOCX file into { blocks, text }.
+ * Read a DOCX file into { blocks, text, headers, footers, footnotes, endnotes }.
  */
 export async function readDocx(
   input: BytesInput | Blob,
@@ -781,7 +1094,14 @@ export async function readDocx(
       else if (node.local === "tbl") blocks.push(tableFromNode(node, numbering));
     }
   }
-  return { blocks, text: blocksToText(blocks) };
+  return {
+    blocks,
+    text: blocksToText(blocks),
+    headers: readHeaderFooterParts(files, "header", numbering),
+    footers: readHeaderFooterParts(files, "footer", numbering),
+    footnotes: readNotesPart(files, "word/footnotes.xml", "footnote", numbering),
+    endnotes: readNotesPart(files, "word/endnotes.xml", "endnote", numbering),
+  };
 }
 
 export function blocksToText(blocks: DocxReadBlock[]): string {

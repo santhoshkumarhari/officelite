@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>officelite — IIFE bundle demo</title>
+<style>
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 2rem; line-height: 1.5; }
+  button { font: inherit; padding: 0.45rem 0.9rem; border: 1px solid #8a8a8a; border-radius: 6px; background: #fff; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>officelite IIFE bundle demo</h1>
+<p>Serve the package root (for example <code>npx serve .</code>), then open this page. It uses the single-file browser bundle and the global <code>officelite</code> object — no modules or bundler needed.</p>
+<button id="btn">Download XLSX</button>
+<p id="status"></p>
+<script src="../dist/officelite.iife.js"></script>
+<script>
+  document.getElementById("btn").addEventListener("click", () => {
+    const buf = officelite.xlsx.write([
+      { Name: "Ada Lovelace", Score: 98 },
+      { Name: "Alan Turing", Score: 95 },
+    ]);
+    officelite.download("people-iife.xlsx", buf);
+    document.getElementById("status").textContent = "Wrote " + buf.length + " bytes with officelite v" + officelite.version + ".";
+  });
+</script>
+</body>
+</html>

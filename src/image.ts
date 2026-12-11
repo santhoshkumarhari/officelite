@@ -208,7 +208,7 @@ function paeth(a: number, b: number, c: number): number {
   return c;
 }
 
-/** Decode a PNG to RGBA pixels. Throws on interlaced or corrupt input. */
+/** Decode a PNG to RGBA pixels (including Adam7-interlaced files). */
 export function decodePng(input: BytesInput): PngDecodeResult {
   const bytes = toBytes(input);
   if (
@@ -260,53 +260,110 @@ export function decodePng(input: BytesInput): PngDecodeResult {
   }
   if (!sawIend) throw new Error("png.decode: missing IEND chunk");
   if (width <= 0 || height <= 0) throw new Error("png.decode: invalid dimensions");
-  if (interlace !== 0) throw new Error("png.decode: interlaced (Adam7) PNGs are not supported");
   const channels = CHANNELS_BY_COLOR_TYPE[colorType];
   if (channels == null) throw new Error(`png.decode: unsupported color type ${colorType}`);
   if (colorType === 3 && !palette) throw new Error("png.decode: palette image missing PLTE chunk");
 
+  if (interlace > 1) throw new Error(`png.decode: invalid interlace method ${interlace}`);
   const bitsPerPixel = channels * bitDepth;
   const rowBytes = Math.ceil((width * bitsPerPixel) / 8);
-  const expectedRaw = height * (rowBytes + 1);
+  // Adam7 passes: [xStart, yStart, xStep, yStep]. Non-interlaced is one pass.
+  const passes: Array<[number, number, number, number]> =
+    interlace === 1
+      ? [
+          [0, 0, 8, 8],
+          [4, 0, 8, 8],
+          [0, 4, 4, 8],
+          [2, 0, 4, 4],
+          [0, 2, 2, 4],
+          [1, 0, 2, 2],
+          [0, 1, 1, 2],
+        ]
+      : [[0, 0, 1, 1]];
+  const passDims = passes.map(([xStart, yStart, xStep, yStep]) => ({
+    xStart,
+    yStart,
+    xStep,
+    yStep,
+    w: width > xStart ? Math.ceil((width - xStart) / xStep) : 0,
+    h: height > yStart ? Math.ceil((height - yStart) / yStep) : 0,
+  }));
+  const expectedRaw = passDims.reduce(
+    (sum, p) => sum + (p.w > 0 && p.h > 0 ? p.h * (Math.ceil((p.w * bitsPerPixel) / 8) + 1) : 0),
+    0
+  );
   const compressed = concatAll(idatParts);
   // PNG IDAT uses the zlib wrapper (2-byte header + DEFLATE + Adler-32).
   const raw = inflate(compressed.subarray(2), { maxBytes: expectedRaw });
   if (raw.length < expectedRaw) throw new Error("png.decode: truncated image data");
 
-  // Unfilter scanlines.
+  // Unfilter each pass, then scatter its pixels into the full-size buffer.
   const bytesPerPixel = Math.max(1, Math.ceil(bitsPerPixel / 8));
   const unfiltered = new Uint8Array(height * rowBytes);
-  for (let y = 0; y < height; y++) {
-    const filterType = raw[y * (rowBytes + 1)];
-    const rowStart = y * (rowBytes + 1) + 1;
-    const outStart = y * rowBytes;
-    const priorStart = (y - 1) * rowBytes;
-    for (let x = 0; x < rowBytes; x++) {
-      const rawByte = raw[rowStart + x];
-      const left = x >= bytesPerPixel ? unfiltered[outStart + x - bytesPerPixel] : 0;
-      const up = y > 0 ? unfiltered[priorStart + x] : 0;
-      const upLeft = y > 0 && x >= bytesPerPixel ? unfiltered[priorStart + x - bytesPerPixel] : 0;
-      let value: number;
-      switch (filterType) {
-        case 0:
-          value = rawByte;
-          break;
-        case 1:
-          value = rawByte + left;
-          break;
-        case 2:
-          value = rawByte + up;
-          break;
-        case 3:
-          value = rawByte + Math.floor((left + up) / 2);
-          break;
-        case 4:
-          value = rawByte + paeth(left, up, upLeft);
-          break;
-        default:
-          throw new Error(`png.decode: unknown filter type ${filterType}`);
+  let src = 0;
+  for (const pass of passDims) {
+    if (pass.w === 0 || pass.h === 0) continue;
+    const passRowBytes = Math.ceil((pass.w * bitsPerPixel) / 8);
+    const passBuf = new Uint8Array(pass.h * passRowBytes);
+    for (let y = 0; y < pass.h; y++) {
+      const filterType = raw[src];
+      const rowStart = src + 1;
+      const outStart = y * passRowBytes;
+      const priorStart = (y - 1) * passRowBytes;
+      for (let x = 0; x < passRowBytes; x++) {
+        const rawByte = raw[rowStart + x];
+        const left = x >= bytesPerPixel ? passBuf[outStart + x - bytesPerPixel] : 0;
+        const up = y > 0 ? passBuf[priorStart + x] : 0;
+        const upLeft = y > 0 && x >= bytesPerPixel ? passBuf[priorStart + x - bytesPerPixel] : 0;
+        let value: number;
+        switch (filterType) {
+          case 0:
+            value = rawByte;
+            break;
+          case 1:
+            value = rawByte + left;
+            break;
+          case 2:
+            value = rawByte + up;
+            break;
+          case 3:
+            value = rawByte + Math.floor((left + up) / 2);
+            break;
+          case 4:
+            value = rawByte + paeth(left, up, upLeft);
+            break;
+          default:
+            throw new Error(`png.decode: unknown filter type ${filterType}`);
+        }
+        passBuf[outStart + x] = value & 0xff;
       }
-      unfiltered[outStart + x] = value & 0xff;
+      src += passRowBytes + 1;
+    }
+    // Scatter pass pixels into the full image.
+    const pixelBytes = channels * (bitDepth / 8);
+    for (let py = 0; py < pass.h; py++) {
+      const fullY = pass.yStart + py * pass.yStep;
+      const passRowStart = py * passRowBytes;
+      const fullRowStart = fullY * rowBytes;
+      for (let px = 0; px < pass.w; px++) {
+        const fullX = pass.xStart + px * pass.xStep;
+        if (bitDepth >= 8) {
+          const from = passRowStart + px * pixelBytes;
+          const to = fullRowStart + fullX * pixelBytes;
+          for (let b = 0; b < pixelBytes; b++) unfiltered[to + b] = passBuf[from + b];
+        } else {
+          const bitPos = px * bitDepth;
+          const byte = passBuf[passRowStart + Math.floor(bitPos / 8)];
+          const shift = 8 - bitDepth - (bitPos % 8);
+          const mask = (1 << bitDepth) - 1;
+          const v = (byte >> shift) & mask;
+          const fullBitPos = fullX * bitDepth;
+          const fullByteIdx = fullRowStart + Math.floor(fullBitPos / 8);
+          const fullShift = 8 - bitDepth - (fullBitPos % 8);
+          unfiltered[fullByteIdx] =
+            (unfiltered[fullByteIdx] & ~(mask << fullShift)) | (v << fullShift);
+        }
+      }
     }
   }
 

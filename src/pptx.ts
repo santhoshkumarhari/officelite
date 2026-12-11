@@ -89,6 +89,8 @@ export interface PptxSlideInput {
   table?: PptxTableInput;
   background?: string;
   layout?: string;
+  /** Speaker notes text (newline-split paragraphs). */
+  notes?: string;
   [key: string]: unknown;
 }
 
@@ -117,10 +119,21 @@ export interface PptxReadShape {
   h?: number;
 }
 
+export interface PptxReadImage {
+  name: string;
+  /** Part name inside the package, e.g. "ppt/media/image1.png". */
+  target: string;
+  /** Raw image bytes; omitted when includeImages is false. */
+  data?: Uint8Array;
+}
+
 export interface PptxReadSlide {
   texts: string[];
   shapes: PptxReadShape[];
   tables: string[][][];
+  images: PptxReadImage[];
+  /** Speaker-notes text when the slide has a notes part. */
+  notes?: string;
 }
 
 export interface PptxPresentation {
@@ -731,7 +744,57 @@ const REL_TYPES = {
   slideLayout: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout",
   theme: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme",
   image: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image",
+  notesSlide: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide",
 };
+
+function notesSlideXml(notes: string): string {
+  const paragraphs = String(notes)
+    .split("\n")
+    .map((line) =>
+      elem(
+        "a:p",
+        null,
+        raw(elem("a:r", null, raw(elem("a:t", null, raw(escapeXml(line))))))
+      )
+    )
+    .join("");
+  const shape = elem(
+    "p:sp",
+    null,
+    raw(
+      elem(
+        "p:nvSpPr",
+        null,
+        raw(
+          elem("p:cNvPr", { id: 2, name: "Notes Placeholder" }) +
+            elem("p:cNvSpPr", null, raw(elem("a:spLocks", { noGrp: 1 }))) +
+            elem("p:nvPr", null, raw(elem("p:ph", { type: "body", idx: 1 })))
+        )
+      ) +
+        elem("p:spPr", null) +
+        elem(
+          "p:txBody",
+          null,
+          raw(elem("a:bodyPr", null) + elem("a:lstStyle", null) + paragraphs)
+        )
+    )
+  );
+  return (
+    XML_DECL +
+    elem(
+      "p:notes",
+      {
+        "xmlns:p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+        "xmlns:a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        "xmlns:r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+      },
+      raw(
+        elem("p:cSld", null, raw(elem("p:spTree", null, raw(GROUP_PROPS + shape)))) +
+          elem("p:clrMapOvr", null, raw(elem("a:masterClrMapping", null)))
+      )
+    )
+  );
+}
 
 /**
  * Write a PPTX presentation.
@@ -798,6 +861,14 @@ export function writePptx(input: unknown, options: PptxWriteOptions = {}): Uint8
     }
   });
 
+  const notesEntries: Array<{ slideIndex: number; noteNumber: number }> = [];
+  slides.forEach((slide, i) => {
+    if (typeof slide.notes === "string" && slide.notes !== "") {
+      notesEntries.push({ slideIndex: i, noteNumber: notesEntries.length + 1 });
+    }
+  });
+  const notesBySlide = new Map(notesEntries.map((e) => [e.slideIndex, e.noteNumber]));
+
   const contentTypes =
     XML_DECL +
     elem(
@@ -821,6 +892,14 @@ export function writePptx(input: unknown, options: PptxWriteOptions = {}): Uint8
               ContentType: "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
             })
           ).join("") +
+          notesEntries
+            .map((entry) =>
+              elem("Override", {
+                PartName: `/ppt/notesSlides/notesSlide${entry.noteNumber}.xml`,
+                ContentType: "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
+              })
+            )
+            .join("") +
           elem("Override", { PartName: "/docProps/core.xml", ContentType: "application/vnd.openxmlformats-package.core-properties+xml" })
       )
     );
@@ -846,6 +925,18 @@ export function writePptx(input: unknown, options: PptxWriteOptions = {}): Uint8
     slideRelIdsPerSlide[i].forEach((relId, k) => {
       rels.push({ id: relId, type: REL_TYPES.image, target: `../media/${mediaBySlide[i][k].name}` });
     });
+    const noteNumber = notesBySlide.get(i);
+    if (noteNumber !== undefined) {
+      rels.push({
+        id: `rId${slideRelIdsPerSlide[i].length + 2}`,
+        type: REL_TYPES.notesSlide,
+        target: `../notesSlides/notesSlide${noteNumber}.xml`,
+      });
+      parts[`ppt/notesSlides/notesSlide${noteNumber}.xml`] = notesSlideXml(slide.notes as string);
+      parts[`ppt/notesSlides/_rels/notesSlide${noteNumber}.xml.rels`] = relationshipsXml([
+        { id: "rId1", type: REL_TYPES.slide, target: `../slides/slide${i + 1}.xml` },
+      ]);
+    }
     parts[`ppt/slides/_rels/slide${i + 1}.xml.rels`] = relationshipsXml(rels);
   });
   for (const medium of ctx.media) {
@@ -886,6 +977,56 @@ function parseRels(files: Map<string, Uint8Array>, path: string): Map<string, st
     if (rel.attrs.Id) map.set(rel.attrs.Id, rel.attrs.Target || "");
   }
   return map;
+}
+
+function parseRelsFull(
+  files: Map<string, Uint8Array>,
+  path: string
+): Map<string, { target: string; type: string }> {
+  const map = new Map<string, { target: string; type: string }>();
+  const text = zipGetText(files, path);
+  if (!text) return map;
+  const root = parseXml(text);
+  for (const rel of findAll(root, "Relationship")) {
+    if (rel.attrs.Id) {
+      map.set(rel.attrs.Id, { target: rel.attrs.Target || "", type: rel.attrs.Type || "" });
+    }
+  }
+  return map;
+}
+
+/** Resolve a relationship target against the directory of its source part. */
+function resolvePartPath(sourcePart: string, target: string): string {
+  let t = String(target || "").replace(/\\/g, "/");
+  if (t.startsWith("/")) return t.slice(1);
+  const dir = sourcePart.includes("/") ? sourcePart.slice(0, sourcePart.lastIndexOf("/")) : "";
+  const segments = (dir ? dir.split("/") : []).concat(t.split("/"));
+  const out: string[] = [];
+  for (const seg of segments) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return out.join("/");
+}
+
+function relsPathFor(part: string): string {
+  const slash = part.lastIndexOf("/");
+  if (slash === -1) return `_rels/${part}.rels`;
+  return `${part.slice(0, slash)}/_rels/${part.slice(slash + 1)}.rels`;
+}
+
+function notesTextFromPart(files: Map<string, Uint8Array>, part: string): string | undefined {
+  const text = zipGetText(files, part);
+  if (!text) return undefined;
+  const root = parseXml(text);
+  const lines: string[] = [];
+  for (const sp of findAll(root, "sp")) {
+    const t = shapeText(sp);
+    if (t !== "") lines.push(t);
+  }
+  const joined = lines.join("\n");
+  return joined === "" ? undefined : joined;
 }
 
 function shapeText(spNode: XmlNode): string {
@@ -945,11 +1086,16 @@ function parseSlide(
 /**
  * Read a PPTX file into slide texts/shapes/tables.
  */
+export interface PptxReadOptions {
+  /** Attach embedded image bytes per slide (default true). */
+  includeImages?: boolean;
+  [key: string]: unknown;
+}
+
 export async function readPptx(
   input: BytesInput | Blob,
-  _options: Record<string, unknown> = {}
+  options: PptxReadOptions = {}
 ): Promise<PptxPresentation> {
-  void _options;
   const bytes = await toBytesAsync(input);
   let files: Map<string, Uint8Array>;
   try {
@@ -975,7 +1121,28 @@ export async function readPptx(
     if (!xmlText) throw new Error(`pptx.read: missing slide part "${target}"`);
     const parsed = parseSlide(xmlText);
     const texts = parsed.shapes.map((s) => s.text).filter((t) => t !== "");
-    return { texts, shapes: parsed.shapes, tables: parsed.tables };
+    const slideRels = parseRelsFull(files, relsPathFor(target));
+    const images: PptxReadImage[] = [];
+    let notes: string | undefined;
+    for (const rel of slideRels.values()) {
+      if (rel.type.endsWith("/image")) {
+        const imageTarget = resolvePartPath(target, rel.target);
+        const image: PptxReadImage = {
+          name: imageTarget.slice(imageTarget.lastIndexOf("/") + 1),
+          target: imageTarget,
+        };
+        if (options.includeImages !== false) {
+          const data = files.get(imageTarget);
+          if (data) image.data = data;
+        }
+        images.push(image);
+      } else if (rel.type.endsWith("/notesSlide")) {
+        notes = notesTextFromPart(files, resolvePartPath(target, rel.target));
+      }
+    }
+    const slide: PptxReadSlide = { texts, shapes: parsed.shapes, tables: parsed.tables, images };
+    if (notes !== undefined) slide.notes = notes;
+    return slide;
   });
   return { slides, slideSize, slideCount: slides.length };
 }

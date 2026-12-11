@@ -210,19 +210,49 @@ inputs (`Blob`) are accepted by every reader. See
 [`examples/browser.html`](examples/browser.html) and
 [`examples/node-demo.mjs`](examples/node-demo.mjs).
 
+### CommonJS
+
+Node and bundlers that resolve `require` get the CommonJS build in
+`dist/cjs/` automatically through the package exports; types follow the
+same split (`dist/cjs/index.d.ts`).
+
+```js
+const { xlsx, csv } = require("officelite");
+const buf = xlsx.write([{ Name: "Ada" }]);
+// Deep CJS modules are available too: require("officelite/dist/cjs/csv.js")
+```
+
+### Script-tag bundles (no modules)
+
+Single-file bundles carry the full API for classic `<script>` tags and AMD
+loaders. The IIFE bundle defines the global `officelite`; the UMD bundle
+(`dist/officelite.umd.cjs`) also works through CommonJS. Both include
+source maps. In the IIFE bundle the Node-only `saveFile` and
+`readFileBytes` helpers throw a descriptive error (use `download` in
+browsers); the UMD bundle keeps the real Node `fs` behaviour under Node.
+
+```html
+<script src="../dist/officelite.iife.js"></script>
+<script>
+  officelite.download("people.xlsx", officelite.xlsx.write([{ Name: "Ada" }]));
+</script>
+```
+
+See [`examples/browser-iife.html`](examples/browser-iife.html).
+
 ## Formats & versions
 
 | Format | Read | Write | Notes |
 |---|---|---|---|
-| XLSX (.xlsx/.xlsm) | ✓ | ✓ | styles, formulas, dates, merges, freeze, filters |
+| XLSX (.xlsx/.xlsm) | ✓ | ✓ | styles, formulas, dates, merges, freeze, filters, comments + images + data-validations (read/write), charts + hyperlinks (read) |
 | ODS (.ods) | ✓ | ✓ | LibreOffice/OpenOffice/Excel |
 | Excel XML (.xml, 2003) | ✓ | ✓ | SpreadsheetML |
-| CSV / TSV | ✓ | ✓ | auto-delimiter, BOM, dynamic typing |
-| DOCX | ✓ | ✓ | headings, lists, tables, styles, page setup |
-| PPTX | ✓ | ✓ | layouts, shapes, tables, images |
-| PDF | ✓ (text) | ✓ (text) | 1.4 writer; reader handles FlateDecode streams |
+| CSV / TSV | ✓ | ✓ | auto-delimiter, BOM, dynamic typing, generator/iterable rows |
+| DOCX | ✓ | ✓ | headings, lists, tables, styles, page setup, headers/footers + footnotes/endnotes (read/write) |
+| PPTX | ✓ | ✓ | layouts, shapes, tables, images, speaker notes + media (read/write) |
+| PDF | ✓ (text) | ✓ (text) | 1.4 writer; reader handles FlateDecode streams, hex strings, ToUnicode CMaps, image/annotation listing |
 | XML / JSON | ✓ | ✓ | generic + row/object mapping |
-| PNG | ✓ | ✓ | gray/RGB/palette/RGBA, 1–16-bit; interlaced decode unsupported |
+| PNG | ✓ | ✓ | gray/RGB/palette/RGBA, 1–16-bit, incl. Adam7 interlaced |
 | GIF | ✓ (1st frame) | — | pure-JS LZW decode in Node |
 | SVG | ✓ (info/text) | ✓ | shapes + tables; rasterising SVG needs a browser |
 | JPEG/WebP/BMP | sniff + browser decode | browser JPEG | see limitations |
@@ -236,16 +266,14 @@ everything since Office 2007 (and the text/XML formats above) is covered.
 
 **Other limitations (honest list):**
 
-- XLSX: no charts/pivots/comments/data-validations/images embedded in
-  *cells* yet (PPTX/DOCX images are supported); macros (.xlsm) read but
-  VBA parts are not preserved on write.
-- DOCX/PPTX readers extract text, styles, lists, and tables; headers/footers,
-  footnotes, and embedded objects are not surfaced.
-- PDF writer uses the standard-14 Helvetica family (Latin-1); the reader is
-  best-effort for subset/CID-encoded documents.
+- XLSX: charts are read (summaries) but not written; no pivots. Macros
+  (.xlsm) read but VBA parts are not preserved on write.
+- Embedded OLE objects are not surfaced by any reader.
+- PDF writer uses the standard-14 Helvetica family (Latin-1); the reader
+  decodes CID text through ToUnicode CMaps when present and is otherwise
+  best-effort for subset-encoded documents.
 - JPEG encode/decode and SVG rasterisation require the browser Canvas API;
   in Node use PNG (lossless, pure JS) or GIF decode.
-- PNG Adam7-interlaced files report a clear unsupported error.
 
 ## Security
 
@@ -258,9 +286,13 @@ names are never used as filesystem paths.
 
 ## Size & performance
 
-Unminified `dist/*.js` totals ≈ 269 KB across all formats; import only what
-you need (`officelite/dist/csv.js` ≈ 7 KB, `dist/zip.js` ≈ 26 KB). The
-published tarball (dist + bin + docs) is ≈ 85 KB gzipped. DEFLATE compression is a
+Unminified ESM in `dist/*.js` totals ≈ 325 KB across all formats, with a
+≈ 301 KB CommonJS twin in `dist/cjs/`; import only what you need
+(`officelite/dist/csv.js` ≈ 9 KB, `dist/zip.js` ≈ 26 KB). The single-file
+browser bundles are ≈ 280 KB (IIFE) and ≈ 265 KB (UMD) unminified, and the
+packed tarball (dist + bin + README) is ≈ 433 KB. Size budgets for each
+artefact are enforced by `scripts/check-size.mjs` during every build, so
+growth is always a deliberate change. DEFLATE compression is a
 greedy LZ77 + fixed-Huffman encoder (real compression, pure JS); PNG
 encoding picks the best filter per row. Readers validate CRCs and honour
 size caps so hostile files fail fast instead of exhausting memory.
@@ -272,7 +304,15 @@ npm install
 npm run build   # tsc → dist/ (+ .d.ts)
 npm test        # build + node:test (zip, formats, API, security suites)
 npm run example # writes demo files to examples/output/
+npm run check:size    # enforce dist and tarball size budgets
+npm run check:package # publint + arethetypeswrong checks (needs a build)
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) runs the full suite on Node
+18/20/22/24 and the package-shape checks on Node 22. The types checker
+verifies the root entry for every resolver; it excludes the UMD bundle
+subpath, whose dynamically assigned CommonJS exports are covered by the
+runtime packaging tests instead (see the workflow for details).
 
 Node ≥ 18 for development (the published package runs anywhere modern).
 

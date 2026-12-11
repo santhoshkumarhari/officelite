@@ -7,6 +7,23 @@ where noted (image JPEG/SVG conversions). Everything is also reachable via
 the namespaces: `xlsx`, `csv`, `docx`, `pptx`, `pdf`, `ods`, `excelXml`,
 `png`, `gif`, `svg`, `xml`, `image`, `zip`, `compress`.
 
+## Package entry points
+
+- **ESM:** `import { xlsx } from "officelite"` resolves to `dist/index.js`
+  with types in `dist/index.d.ts`; deep imports such as
+  `officelite/dist/csv.js` resolve to the matching file in `dist/`.
+  ESM files carry source maps (`dist/*.js.map`).
+- **CommonJS:** `require("officelite")` resolves to `dist/cjs/index.js`
+  with types in `dist/cjs/index.d.ts`; deep modules live in
+  `dist/cjs/*.js`. The CJS twin has no source maps of its own — the ESM
+  maps cover the same code.
+- **Browser IIFE:** `dist/officelite.iife.js` defines the global
+  `officelite` for classic script tags (full API, source map included).
+  The Node-only `saveFile` and `readFileBytes` helpers throw a descriptive
+  error there; use `download` in browsers.
+- **UMD:** `dist/officelite.umd.cjs` works through CommonJS, AMD, or as a
+  browser global, with the real Node `fs` helpers intact under Node.
+
 ## Unified API
 
 ### `parse(input, options?) → Promise<model>`
@@ -61,6 +78,20 @@ Write options: `sheetName`, `header` (default true for objects),
 `pageMargins`, `pageSetup`, `compression` (`"deflate"` default | `"store"`),
 `parts`, `onBeforeWrite(parts)`, `hooks.transformCell(ctx)`, `modified`.
 
+Per-sheet `comments: [{ ref, author?, text }]`,
+`images: [{ data, anchor? | col?/row?, width?, height?, name? }]`
+(PNG/JPEG/GIF/BMP bytes; size sniffed from the header when width/height
+are omitted), and
+`dataValidations: [{ type?, operator?, sqref? | ref? | cells?, formula1?,
+formula2?, allowBlank?, showDropDown?, errorTitle?, error?, promptTitle?,
+prompt? }]` are written natively. Read sheets include `dataValidations`
+with expanded `cells` (omitted past 10,000 cells); `showDropDown` uses UI
+meaning (Excel stores the inverse). The same fields on write options
+apply to the first sheet. Rows may be a sync generator
+or any sync iterable; `xlsx.writeAsync(data, options)` additionally
+accepts async-iterable rows (e.g. database cursors). The workbook is
+still returned as one `Uint8Array`.
+
 Built-in named styles: `header`, `title`, `bold`, `italic`, `underline`,
 `center`, `wrap`, `currency`, `currency0`, `percent`, `percent0`,
 `integer`, `number`, `number2`, `scientific`, `date`, `datetime`, `time`,
@@ -70,8 +101,16 @@ border: "thin" | {top,right,bottom,left}, numFmt }`.
 
 Read options: `sheet` (index/name/list, default all), `asObjects`
 (+ `headerRow`), `formulas` (return `{v,f}`), `dates` (default true),
-`keepEmptyCells`. Result: `{ sheetNames, sheets: [{ name, rows, data?,
-merges, freeze, dimension, columns }], props: { title?, creator? } }`.
+`keepEmptyCells`, `includeComments`/`includeImages`/`includeCharts`/
+`includeHyperlinks` (default true; `includeImages: false` lists images
+without bytes). Result: `{ sheetNames, sheets: [{ name, rows, data?,
+merges, freeze, dimension, columns, comments, images, charts,
+hyperlinks }], charts: [...all charts], props: { title?, creator? } }`.
+`comments`: `{ ref, author?, text }`. `images`: `{ name, target, data?,
+col?, row? }` (raw bytes, 1-based anchor cell when known). `charts`:
+`{ target, type, title?, series: [{ name?, values?, categories? }] }`
+with cell-range references. `hyperlinks`: `{ ref, target?, location?,
+display? }`.
 Helpers: `xlsx.toObjects(input, options)`, `xlsx.rowsToObjects(rows, headerIndex)`.
 
 ## ODS / Excel-XML — `ods.write/read`, `excelXml.write/read`
@@ -86,7 +125,9 @@ options (`sheet`, `asObjects`, `formulas`, `dates`).
 Parse options: `delimiter` (`"auto"` default: , ; tab |), `header`,
 `dynamicTyping`, `skipEmptyLines`, `quoteChar`.
 Stringify options: `delimiter`, `fields`, `header`, `quoteAll`, `quoteChar`,
-`eol` (default `"\r\n"`), `escapeQuotes`, `sanitizeFormulas`.
+`eol` (default `"\r\n"`), `escapeQuotes`, `sanitizeFormulas`. Rows may be
+any sync iterable (generator); iterable object rows take header fields
+from the first row only.
 `csv.parseObjects(text, options)` = parse with headers.
 
 ## DOCX — `docx.write(input, options?)`, `docx.read(input, options?)`
@@ -98,10 +139,18 @@ Write input: string | block array | `{ blocks }`. Blocks:
 `{ text, bold/b, italic/i, underline/u, strike, color, size (pt), font }`.
 Options: `title`, `creator`, `pageSize` (`"Letter"|"A4"|{width,height}` inches),
 `margins` (inches), `styles` (per-style overrides keyed by style id),
+`headers`/`footers` (string = one part, newline-split; string array = one
+part per entry; block array or `{blocks}` = one formatted part; array of
+`{blocks}` = multiple parts), `footnotes`/`endnotes`
+(`[{ id?, text? | blocks? }]`; ids auto-assigned from 2, separators
+emitted; reference from a run with `{ text: "", footnote: id }`),
 `compression`, `parts`, `onBeforeWrite`, `modified`.
 
-Read returns `{ blocks, text }` (paragraphs with runs + style + list flags,
-tables as string grids) — feeds straight back into `write`.
+Read returns `{ blocks, text, headers, footers, footnotes, endnotes }`
+(paragraphs with runs + style + list flags, tables as string grids) —
+feeds straight back into `write`. `headers`/`footers` are part texts in
+part order; `footnotes`/`endnotes` are `{ id, text }` (separator notes
+skipped). Body `text` remains body-only.
 
 Conversions (all accept bytes/Blob/read-model):
 `docx.toText(input)` · `docx.toHtml(input, { styleMap?, fullPage?, title?, tableHeader? })` ·
@@ -110,7 +159,8 @@ Conversions (all accept bytes/Blob/read-model):
 ## PPTX — `pptx.write(input, options?)`, `pptx.read(input) → Promise<{ slides, slideSize, slideCount }>`
 
 Write input: slide array | `{ slides }` | single slide.
-Slide: `{ title, subtitle, text, bullets, shapes, table, background, layout }`.
+Slide: `{ title, subtitle, text, bullets, shapes, table, background, layout, notes? }`
+(`notes` is speaker-notes text, newline-split into paragraphs).
 Bullets: string | `{ text|runs, level?, ordered? }`.
 Shapes (inches): `{ type, x, y, w, h, text|runs, fill, color, line, lineWidth,
 fontSize, bold, italic, align, valign }`; image shapes:
@@ -118,8 +168,10 @@ fontSize, bold, italic, align, valign }`; image shapes:
 Options: `layout` (`"16x9"` default | `"16x10" | "4x3" | "wide" | {cx,cy}` EMU),
 `width`/`height` (inches), `title`, `author`/`creator`, `compression`,
 `parts`, `onBeforeWrite`, `modified`.
-Read slides expose `texts[]`, `shapes[]` (name/text/x/y/w/h in inches), `tables[][][]`.
-`pptx.toText(input)` renders a text dump.
+Read slides expose `texts[]`, `shapes[]` (name/text/x/y/w/h in inches),
+`tables[][][]`, `images[]` (`{ name, target, data? }`; `includeImages:
+false` omits bytes), and `notes?` (speaker-notes text when a notes part
+exists). `pptx.toText(input)` renders a text dump.
 
 ## PDF — `pdf.write(input, options?)`, `pdf.read(input, options?)`
 
@@ -128,7 +180,14 @@ Write input: string | string[] | `{ pages: [...] }` | line objects
 Options: `fontSize` (12), `lineHeight` (1.35), `margin` (40pt), `pageSize`
 (`"Letter"|"A4"|{width,height}` pt), `wrap` (default true), `compress`,
 `title`, `author`, `creator`.
-Read returns `{ text, pages }`; `options.maxBytes` caps inflated streams.
+Read returns `{ text, pages, images, annotations }`; `options.maxBytes`
+caps inflated streams. Text decoding covers literal and hex strings,
+`TJ` arrays (including hex items), UTF-16BE hex strings, and CID text
+through per-font ToUnicode CMaps (`bfchar`/`bfrange`, selected by `Tf`;
+a single CMap in the file is used as fallback). `images`
+lists image XObjects (`{ object, width?, height?, colorSpace?,
+bitsPerComponent?, filter? }`); `annotations` lists annotation objects
+(`{ object, type, contents?, title? }`).
 `pdf.toText(input)` returns text only.
 
 ## XML — `xml.parse(text) → XmlNode`, `xml.stringify(data, options?)`
@@ -143,7 +202,7 @@ available from `officelite/dist/xml.js`.
 ## Images — `png.decode/encode`, `gif.decode`, `svg.parse/write/table`, `image.*`
 
 - `png.decode(bytes) → { width, height, data: RGBA, bitDepth, colorType }`
-  (gray/RGB/palette/gray+alpha/RGBA at 1–16 bit; throws on interlaced).
+  (gray/RGB/palette/gray+alpha/RGBA at 1–16 bit, incl. Adam7 interlaced).
 - `png.encode({width,height,data}) → Uint8Array` with `{ filter: "auto"|0..4 }`.
 - `gif.decode(bytes) → { width, height, data }` — first frame, pure JS LZW.
 - `svg.write({width,height,shapes,title?,background?}) → string`;

@@ -47,7 +47,7 @@ import {
   isPlainObject,
 } from "./utils.js";
 import { parseCsv, stringifyCsv } from "./csv.js";
-import { writeXlsx, readXlsx, rowsToObjects } from "./xlsx.js";
+import { writeXlsx, writeXlsxAsync, readXlsx, rowsToObjects } from "./xlsx.js";
 import {
   writeDocx,
   readDocx,
@@ -1197,6 +1197,7 @@ export { downloadFile, saveFile, readFileBytes };
 
 export const xlsx = {
   write: writeXlsx,
+  writeAsync: writeXlsxAsync,
   read: readXlsx,
   rowsToObjects,
 };
@@ -1317,6 +1318,7 @@ export const compress = {
 
 export {
   writeXlsx,
+  writeXlsxAsync,
   readXlsx,
   parseCsv,
   stringifyCsv,
@@ -1346,6 +1348,14 @@ export type {
   XlsxReadOptions,
   XlsxStyle,
   XlsxCellObject,
+  XlsxComment,
+  XlsxImage,
+  XlsxChart,
+  XlsxChartSeries,
+  XlsxHyperlink,
+  XlsxCommentInput,
+  XlsxImageInput,
+  XlsxDataValidation,
 } from "./xlsx.js";
 export type { CsvParseOptions, CsvStringifyOptions } from "./csv.js";
 export type {
@@ -1353,9 +1363,25 @@ export type {
   DocxReadBlock,
   DocxWriteOptions,
   DocxHtmlOptions,
+  DocxNote,
+  DocxSectionPartInput,
+  DocxNoteInput,
 } from "./docx.js";
-export type { PptxPresentation, PptxWriteOptions, PptxSlideInput } from "./pptx.js";
-export type { PdfDocument, PdfWriteOptions, PdfReadOptions } from "./pdf.js";
+export type {
+  PptxPresentation,
+  PptxWriteOptions,
+  PptxSlideInput,
+  PptxReadSlide,
+  PptxReadImage,
+  PptxReadOptions,
+} from "./pptx.js";
+export type {
+  PdfDocument,
+  PdfWriteOptions,
+  PdfReadOptions,
+  PdfImageInfo,
+  PdfAnnotation,
+} from "./pdf.js";
 export type { XmlNode } from "./xml.js";
 export type { BytesInput } from "./zip.js";
 
