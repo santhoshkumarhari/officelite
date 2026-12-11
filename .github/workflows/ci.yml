@@ -35,3 +35,6 @@ jobs:
       - name: Package shape checks
         if: matrix.node-version == 22
         run: npm run check:package
+      - name: Audit dependencies
+        if: matrix.node-version == 22
+        run: npm audit --audit-level=high

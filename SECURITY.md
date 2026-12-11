@@ -3,8 +3,9 @@
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately to the maintainers
-(via GitHub's private vulnerability reporting on this repository, or by
-emailing the maintainer listed on npm) rather than opening a public issue.
+(via GitHub private vulnerability reporting on [this
+repository](https://github.com/santhoshkumarhari/officelite/security), or
+by emailing the maintainer listed on npm) rather than opening a public issue.
 Include a minimal reproduction (file format, input, expected vs actual
 behaviour). You should receive an acknowledgement within a few days.
 
@@ -15,7 +16,8 @@ Only the latest published `0.x` release receives security fixes.
 ## Hardening built into officelite
 
 - **Zero runtime dependencies** — nothing to audit at runtime; dev-only
-  tools (TypeScript, Node types) are pinned and audited in CI.
+  tools (TypeScript, esbuild, and the package checkers) install from the
+  lockfile in CI and are audited there with `npm audit`.
 - **Zip-bomb limits** — `inflate`/`gunzipDecompress` accept `maxBytes`;
   `zipRead` accepts `maxUncompressedBytes` and `maxEntries`, and caps
   each entry's decompression at its declared size. CRC32 is verified.

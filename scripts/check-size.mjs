@@ -11,6 +11,7 @@
  * during a build it runs automatically as the last step).
  */
 import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -44,12 +45,28 @@ async function fileSize(path) {
 function packedSize() {
   // Invoke npm through its JS entry point so this also works on Windows,
   // where `npm` is a .cmd shim that child_process cannot spawn directly.
-  const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-  const out = execFileSync(process.execPath, [npmCli, "pack", "--dry-run", "--json", "--ignore-scripts"], {
+  // The entry point location depends on the install layout: Windows installs
+  // put node_modules beside node.exe, while POSIX installs (including
+  // GitHub setup-node) put it under lib/ next to bin/. Probe both layouts
+  // and fall back to the npm shim on PATH (via a shell on Windows).
+  const binDir = dirname(process.execPath);
+  const npmCli = [
+    join(binDir, "node_modules", "npm", "bin", "npm-cli.js"),
+    join(binDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  ].find((candidate) => existsSync(candidate));
+  const packArgs = ["pack", "--dry-run", "--json", "--ignore-scripts"];
+  const options = {
     cwd: root,
     encoding: "utf8",
     env: { ...process.env, npm_config_cache: join(root, ".npm-cache") },
-  });
+  };
+  const out = npmCli
+    ? execFileSync(process.execPath, [npmCli, ...packArgs], options)
+    : execFileSync(
+        process.platform === "win32" ? "npm.cmd" : "npm",
+        packArgs,
+        { ...options, shell: process.platform === "win32" },
+      );
   const parsed = JSON.parse(out.slice(out.indexOf("[")));
   return parsed[0].size;
 }

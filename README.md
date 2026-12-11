@@ -18,7 +18,7 @@ Replaces the usual pile of libraries in one install:
 - **Zero runtime dependencies.** TypeScript and Node types are dev-only.
 - **Node, browsers, Deno, Bun.** No Node built-ins in the core paths.
 - **Typed.** Full `.d.ts` generated from strict TypeScript sources.
-- **Tree-shakeable.** Every format is its own ES module (`officelite/dist/csv.js` is 7 KB); the root entry is side-effect free.
+- **Tree-shakeable.** Every format is its own ES module (`officelite/dist/csv.js` is ≈ 9 KB); the root entry is side-effect free.
 - **Customisable everywhere:** per-call options, global `configure()`, named-style overrides, cell hooks, raw ZIP-part overrides, format plugins.
 
 ## Install
@@ -27,7 +27,7 @@ Replaces the usual pile of libraries in one install:
 npm install officelite
 ```
 
-Requires Node ≥ 18 (tested on 18/20/22/24) or any evergreen browser.
+Requires Node ≥ 18 or any evergreen browser; CI covers Node 18, 20, 22, and 24.
 
 ## Quick start
 
