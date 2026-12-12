@@ -21,6 +21,24 @@ Replaces the usual pile of libraries in one install:
 - **Tree-shakeable.** Every format is its own ES module (`@officelite/officelite/dist/csv.js` is ≈ 18 KB); the root entry is side-effect free.
 - **Customisable everywhere:** per-call options, global `configure()`, named-style overrides, cell hooks, raw ZIP-part overrides, format plugins.
 
+## Screenshots
+
+Captured from the files generated in `examples/output/` by
+[`examples/node-demo.mjs`](examples/node-demo.mjs). Recapture any time with
+`npm run example` followed by `node scripts/make-screenshots.mjs`.
+
+![Spreadsheet written by officelite: people.xlsx, Team sheet](docs/screenshots/people-xlsx.png)
+*`people.xlsx` — written with `xlsx.write` (header row, column widths, freeze pane, auto-filter), read back for display.*
+
+![Document written by officelite, rendered to HTML: report.docx](docs/screenshots/report-docx.png)
+*`report.docx` — the same data converted with `convert`, shown via `docx.toHtml`.*
+
+![Presentation written by officelite: first slide of deck.pptx](docs/screenshots/deck-pptx.png)
+*`deck.pptx` — title slide written with `pptx.write`, rendered from the slide's shapes.*
+
+![PDF written by officelite: notes.pdf page](docs/screenshots/notes-pdf.png)
+*`notes.pdf` — page written with `pdf.write`; text extracted with `pdf.toText`.*
+
 ## Install
 
 ```bash
