@@ -19,13 +19,13 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const distDir = join(root, "dist");
 
-// Measured at Batch 2 (0.1.0 + dual CJS + bundles + maps), plus headroom.
+// Measured after shape/style/merges/DOCX-image/ObjStm/streaming/JPEG/BMP additions, plus headroom.
 const BUDGETS = {
-  esmJsTotal: 360_000, // dist/*.js excluding the two browser bundles
-  cjsJsTotal: 340_000, // dist/cjs/*.js
-  iifeBundle: 310_000, // dist/officelite.iife.js
-  umdBundle: 300_000, // dist/officelite.umd.cjs
-  packedTarball: 485_000, // npm pack tarball size (gzipped stream)
+  esmJsTotal: 472_000, // dist/*.js excluding the two browser bundles
+  cjsJsTotal: 426_000, // dist/cjs/*.js
+  iifeBundle: 407_000, // dist/officelite.iife.js
+  umdBundle: 385_000, // dist/officelite.umd.cjs
+  packedTarball: 612_000, // npm pack tarball size (gzipped stream)
 };
 
 async function dirJsTotal(dir, exclude = new Set()) {

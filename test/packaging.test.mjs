@@ -13,7 +13,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const fromRoot = (...parts) => join(root, ...parts);
 
 function assertUsableApi(ol) {
-  assert.equal(ol.version, "0.1.0");
+  const pkg = JSON.parse(readFileSync(fromRoot("package.json"), "utf8"));
+  assert.equal(ol.version, pkg.version);
   // JSON round-trip normalises objects created in a vm realm (whose
   // Object.prototype differs) back into this realm for deepStrictEqual.
   const rows = JSON.parse(JSON.stringify(ol.csv.parse("a;b\n1;2\n", { header: true })));

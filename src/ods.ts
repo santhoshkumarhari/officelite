@@ -6,10 +6,10 @@
  * alongside modern XLSX. Both read into the same workbook model as
  * xlsx.read(): { sheetNames, sheets: [{ name, rows, ... }] }.
  * Legacy binary formats (.xls/.doc/.ppt) are detected separately and
- * reported with a clear error — convert them with Excel/LibreOffice
+ * reported with a clear error â€” convert them with Excel/LibreOffice
  * to OOXML first.
  */
-import { zipRead, zipWrite, zipGetText, type BytesInput } from "./zip.js";
+import { zipReadFiltered, zipWrite, zipGetText, type BytesInput } from "./zip.js";
 import {
   elem,
   raw,
@@ -23,8 +23,10 @@ import {
   textContent,
   type XmlNode,
 } from "./xml.js";
-import { isPlainObject, toBytesAsync, toTextAsync } from "./utils.js";
+import { colToLetter, isPlainObject, parseRange, toBytesAsync, toTextAsync } from "./utils.js";
 import {
+  normalizeFreeze,
+  normalizeMerges,
   normalizeWorkbook,
   rowsToObjects,
   type NormalizedSheet,
@@ -53,12 +55,25 @@ function isCellLike(value: unknown): boolean {
 /* ODS writing                                                         */
 /* ------------------------------------------------------------------ */
 
-function odsCellXml(rawCell: unknown): string {
+interface CellSpan {
+  colSpan: number;
+  rowSpan: number;
+}
+
+function spanAttrs(span: CellSpan | undefined): Record<string, number> {
+  if (!span) return {};
+  const attrs: Record<string, number> = {};
+  if (span.colSpan > 1) attrs["table:number-columns-spanned"] = span.colSpan;
+  if (span.rowSpan > 1) attrs["table:number-rows-spanned"] = span.rowSpan;
+  return attrs;
+}
+
+function odsCellXml(rawCell: unknown, span?: CellSpan): string {
   const cell = isCellLike(rawCell) ? (rawCell as { v?: unknown; f?: string }) : { v: rawCell };
   const value = cell.v;
   const formula = cell.f ? String(cell.f).replace(/^=/, "") : null;
   if (value == null && !formula) {
-    return elem("table:table-cell", null);
+    return elem("table:table-cell", spanAttrs(span));
   }
   if (value instanceof Date) {
     const iso = value.toISOString();
@@ -68,6 +83,7 @@ function odsCellXml(rawCell: unknown): string {
         "table:style-name": "cel-date",
         "office:value-type": "date",
         "office:date-value": iso,
+        ...spanAttrs(span),
         ...(formula ? { "table:formula": `of:=${formula}` } : {}),
       },
       raw(elem("text:p", null, raw(escapeXml(iso.slice(0, 10)))))
@@ -79,6 +95,7 @@ function odsCellXml(rawCell: unknown): string {
       {
         "office:value-type": "float",
         "office:value": String(value),
+        ...spanAttrs(span),
         ...(formula ? { "table:formula": `of:=${formula}` } : {}),
       },
       raw(elem("text:p", null, raw(escapeXml(String(value)))))
@@ -90,6 +107,7 @@ function odsCellXml(rawCell: unknown): string {
       {
         "office:value-type": "boolean",
         "office:boolean-value": value ? "true" : "false",
+        ...spanAttrs(span),
         ...(formula ? { "table:formula": `of:=${formula}` } : {}),
       },
       raw(elem("text:p", null, raw(escapeXml(String(value)))))
@@ -100,17 +118,50 @@ function odsCellXml(rawCell: unknown): string {
     "table:table-cell",
     {
       "office:value-type": "string",
+      ...spanAttrs(span),
       ...(formula ? { "table:formula": `of:=${formula}` } : {}),
     },
     raw(elem("text:p", null, raw(escapeXml(text))))
   );
 }
 
-function odsContentXml(sheets: NormalizedSheet[]): string {
+function mergeSpans(
+  merges: string[]
+): { anchors: Map<string, CellSpan>; covered: Set<string> } {
+  const anchors = new Map<string, CellSpan>();
+  const covered = new Set<string>();
+  for (const range of merges) {
+    const parsed = parseRange(range);
+    if (!parsed) continue;
+    const colSpan = parsed.maxCol - parsed.minCol + 1;
+    const rowSpan = parsed.maxRow - parsed.minRow + 1;
+    anchors.set(`${parsed.minRow},${parsed.minCol}`, { colSpan, rowSpan });
+    for (let r = parsed.minRow; r <= parsed.maxRow; r++) {
+      for (let c = parsed.minCol; c <= parsed.maxCol; c++) {
+        if (r !== parsed.minRow || c !== parsed.minCol) covered.add(`${r},${c}`);
+      }
+    }
+  }
+  return { anchors, covered };
+}
+
+function odsContentXml(sheets: NormalizedSheet[], options: OdsWriteOptions): string {
   const tables = sheets
     .map((sheet) => {
+      const { anchors, covered } = mergeSpans(normalizeMerges(sheet.options, options));
       const rows = allRows(sheet)
-        .map((row) => elem("table:table-row", null, raw((row || []).map(odsCellXml).join(""))))
+        .map((row, rowIdx) => {
+          const rowNum = rowIdx + 1;
+          const cells = (row || [])
+            .map((cell, colIdx) => {
+              const colNum = colIdx + 1;
+              const key = `${rowNum},${colNum}`;
+              if (covered.has(key)) return elem("table:covered-table-cell", null);
+              return odsCellXml(cell, anchors.get(key));
+            })
+            .join("");
+          return elem("table:table-row", null, raw(cells));
+        })
         .join("");
       return elem(
         "table:table",
@@ -121,7 +172,7 @@ function odsContentXml(sheets: NormalizedSheet[]): string {
     .join("");
   return (
     XML_DECL +
-    `<office:document-content xmlns:office="urn:oasis.opendocument:ns:office:1.0" xmlns:style="urn:oasis.opendocument:ns:style:1.0" xmlns:text="urn:oasis.opendocument:ns:text:1.0" xmlns:table="urn:oasis.opendocument:ns:table:1.0" xmlns:number="urn:oasis.opendocument:ns:datastyle:1.0" office:version="1.2">` +
+    `<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0" office:version="1.2">` +
     `<office:automatic-styles>` +
     `<number:date-style style:name="date1"><number:year number:style="long"/><number:text>-</number:text><number:month number:style="long"/><number:text>-</number:text><number:day number:style="long"/></number:date-style>` +
     `<style:style style:name="cel-date" style:family="table-cell" style:data-style="date1"/>` +
@@ -131,13 +182,81 @@ function odsContentXml(sheets: NormalizedSheet[]): string {
   );
 }
 
+function odsSettingsXml(
+  sheets: NormalizedSheet[],
+  freezes: Array<{ row: number; col: number } | null>
+): string {
+  const sheetItems = sheets
+    .map((sheet, idx) => {
+      const freeze = freezes[idx];
+      if (!freeze || (freeze.row <= 1 && freeze.col <= 1)) return "";
+      return elem(
+        "config:config-item",
+        { "config:name": sheet.name },
+        raw(
+          elem(
+            "config:config-item",
+            { "config:name": "FreezePane" },
+            raw(
+              elem("config:config-item", { "config:name": "Col" }, raw(String(freeze.col - 1))) +
+                elem("config:config-item", { "config:name": "Row" }, raw(String(freeze.row - 1)))
+            )
+          )
+        )
+      );
+    })
+    .join("");
+  return (
+    XML_DECL +
+    elem(
+      "office:document-settings",
+      {
+        "xmlns:office": "urn:oasis:names:tc:opendocument:xmlns:office:1.0",
+        "xmlns:config": "urn:oasis:names:tc:opendocument:xmlns:config:1.0",
+        "office:version": "1.2",
+      },
+      raw(
+        elem(
+          "office:settings",
+          null,
+          raw(
+            elem(
+              "config:config-item-set",
+              { "config:name": "ooo:application-config" },
+              raw(
+                elem(
+                  "config:config-item-map-indexed",
+                  { "config:name": "com.sun.star.sheet" },
+                  raw(
+                    elem(
+                      "config:config-item-entry",
+                      { "config:offset": "0" },
+                      raw(
+                        elem(
+                          "config:config-item-map-named",
+                          { "config:name": "com.sun.star.sheet" },
+                          raw(sheetItems)
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 const ODS_STYLES_XML =
   XML_DECL +
-  `<office:document-styles xmlns:office="urn:oasis.opendocument:ns:office:1.0" xmlns:style="urn:oasis.opendocument:ns:style:1.0" office:version="1.2"><office:styles/></office:document-styles>`;
+  `<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" office:version="1.2"><office:styles/></office:document-styles>`;
 
 const ODS_MANIFEST_XML =
   XML_DECL +
-  `<manifest:manifest xmlns:manifest="urn:oasis.opendocument:ns:manifest:1.0" manifest:version="1.2">` +
+  `<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">` +
   `<manifest:file-entry manifest:full-path="/" manifest:media-type="application/vnd.oasis.opendocument.spreadsheet"/>` +
   `<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>` +
   `<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>` +
@@ -151,11 +270,22 @@ export function writeOds(data: unknown, options: OdsWriteOptions = {}): Uint8Arr
   if (data == null) throw new TypeError("ods.write: data is required");
   const sheets = normalizeWorkbook(data, options);
   if (sheets.length === 0) throw new Error("ods.write: workbook has no sheets");
+  const freezes = sheets.map((sheet) => normalizeFreeze(sheet.options.freeze ?? options.freeze));
+  const settingsXml = freezes.some((f) => f && (f.row > 1 || f.col > 1))
+    ? odsSettingsXml(sheets, freezes)
+    : null;
+  const manifestXml = settingsXml
+    ? ODS_MANIFEST_XML.replace(
+        "</manifest:manifest>",
+        `<manifest:file-entry manifest:full-path="settings.xml" manifest:media-type="text/xml"/></manifest:manifest>`
+      )
+    : ODS_MANIFEST_XML;
   const parts: Record<string, string | Uint8Array | null> = {
     mimetype: "application/vnd.oasis.opendocument.spreadsheet",
-    "content.xml": odsContentXml(sheets),
+    "content.xml": odsContentXml(sheets, options),
     "styles.xml": ODS_STYLES_XML,
-    "META-INF/manifest.xml": ODS_MANIFEST_XML,
+    "META-INF/manifest.xml": manifestXml,
+    ...(settingsXml ? { "settings.xml": settingsXml } : {}),
   };
   if (options.parts) {
     for (const [name, content] of Object.entries(options.parts)) parts[name] = content;
@@ -225,6 +355,50 @@ function odsCellValue(
   return value;
 }
 
+function odsFreezeMap(
+  files: Map<string, Uint8Array>
+): Map<string, { col: number; row: number; ref: string }> {
+  const freezes = new Map<string, { col: number; row: number; ref: string }>();
+  const text = zipGetText(files, "settings.xml");
+  if (!text) return freezes;
+  let root: XmlNode;
+  try {
+    root = parseXml(text);
+  } catch {
+    return freezes;
+  }
+  const itemName = (n: XmlNode): string => n.attrs["config:name"] || n.attrs.name || "";
+  for (const mapNode of findAll(root, "config-item-map-named")) {
+    for (const sheetItem of childrenOf(mapNode, "config-item")) {
+      const sheetName = itemName(sheetItem);
+      if (!sheetName) continue;
+      const freezeNode = findAll(sheetItem, "config-item").find((n) => itemName(n) === "FreezePane");
+      if (!freezeNode) continue;
+      let colSplit = 0;
+      let rowSplit = 0;
+      let found = false;
+      for (const n of findAll(freezeNode, "config-item")) {
+        const nm = itemName(n);
+        if (nm === "Col" || nm === "Column") {
+          colSplit = parseInt(textContent(n), 10) || 0;
+          found = true;
+        } else if (nm === "Row") {
+          rowSplit = parseInt(textContent(n), 10) || 0;
+          found = true;
+        }
+      }
+      if (found) {
+        freezes.set(sheetName, {
+          col: colSplit + 1,
+          row: rowSplit + 1,
+          ref: `${colToLetter(colSplit + 1)}${rowSplit + 1}`,
+        });
+      }
+    }
+  }
+  return freezes;
+}
+
 /**
  * Read an ODS spreadsheet into the shared workbook model.
  */
@@ -235,7 +409,11 @@ export async function readOds(
   const bytes = await toBytesAsync(input);
   let files: Map<string, Uint8Array>;
   try {
-    files = zipRead(bytes).files;
+    files = zipReadFiltered(bytes, {
+      maxUncompressedBytes: options.maxUncompressedBytes,
+      maxEntries: options.maxEntries,
+      accept: (name) => !name.startsWith("Pictures/") && !name.startsWith("Thumbnails/"),
+    }).files;
   } catch (err) {
     throw new Error(`ods.read: ${(err as Error).message}`);
   }
@@ -264,11 +442,13 @@ export async function readOds(
     }
   }
 
+  const freezeMap = odsFreezeMap(files);
   const sheets = selectedTables.map((tableNode, tableIndex) => {
     const name = tableNode.attrs["table:name"] || sheetNames[allTables.indexOf(tableNode)] || `Sheet${tableIndex + 1}`;
     const rowNodes: XmlNode[] = [];
     collectRows(tableNode, rowNodes);
     const rows: unknown[][] = [];
+    const merges: string[] = [];
     let maxCol = 0;
     for (const rowNode of rowNodes) {
       const rowRepeat = Math.min(
@@ -282,6 +462,19 @@ export async function readOds(
           MAX_COLUMNS,
           Math.max(1, parseInt(cellNode.attrs["table:number-columns-repeated"] || cellNode.attrs["number-columns-repeated"] || "1", 10) || 1)
         );
+        if (cellNode.local === "table-cell") {
+          const colSpan =
+            parseInt(cellNode.attrs["table:number-columns-spanned"] || cellNode.attrs["number-columns-spanned"] || "1", 10) || 1;
+          const rowSpan =
+            parseInt(cellNode.attrs["table:number-rows-spanned"] || cellNode.attrs["number-rows-spanned"] || "1", 10) || 1;
+          if (colSpan > 1 || rowSpan > 1) {
+            const anchorRow = rows.length + 1;
+            const anchorCol = baseRow.length + 1;
+            merges.push(
+              `${colToLetter(anchorCol)}${anchorRow}:${colToLetter(anchorCol + colSpan - 1)}${anchorRow + rowSpan - 1}`
+            );
+          }
+        }
         const value = odsCellValue(cellNode, options);
         for (let k = 0; k < cellRepeat; k++) baseRow.push(value);
         if (baseRow.length > maxCol) maxCol = baseRow.length;
@@ -312,7 +505,7 @@ export async function readOds(
       name: string;
       rows: unknown[][];
       merges: string[];
-      freeze: null;
+      freeze: { col: number; row: number; ref: string } | null;
       dimension: null;
       columns: never[];
       comments: never[];
@@ -320,10 +513,11 @@ export async function readOds(
       charts: never[];
       hyperlinks: never[];
       dataValidations: never[];
+      conditionalFormatting: never[];
       data?: Array<Record<string, unknown>>;
     } = {
-      name, rows: dense, merges: [], freeze: null, dimension: null, columns: [],
-      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [],
+      name, rows: dense, merges, freeze: freezeMap.get(name) ?? null, dimension: null, columns: [],
+      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [], conditionalFormatting: [],
     };
     if (options.asObjects) {
       result.data = rowsToObjects(
@@ -354,24 +548,55 @@ export function writeExcelXml(data: unknown, options: XlsxWriteOptions = {}): st
   const sheets = normalizeWorkbook(data, options);
   const worksheets = sheets
     .map((sheet) => {
+      const { anchors, covered } = mergeSpans(normalizeMerges(sheet.options, options));
       const rows = allRows(sheet);
       const rowsXml = rows
-        .map((row) => {
+        .map((row, rowIdx) => {
+          const rowNum = rowIdx + 1;
           const cells = (row || [])
-            .map((rawCell) => {
+            .map((rawCell, colIdx) => {
+              const colNum = colIdx + 1;
+              const key = `${rowNum},${colNum}`;
+              if (covered.has(key)) return `<Cell/>`;
               const cell = isCellLike(rawCell) ? (rawCell as { v?: unknown; f?: string }) : { v: rawCell };
               const { type, text } = excelXmlCellType(cell.v);
               const formulaAttr = cell.f ? ` ss:Formula="${escapeXml(String(cell.f).replace(/^=/, ""))}"` : "";
-              return `<Cell${formulaAttr}><Data ss:Type="${type}">${escapeXml(text)}</Data></Cell>`;
+              const span = anchors.get(key);
+              const mergeAttr =
+                span && (span.colSpan > 1 || span.rowSpan > 1)
+                  ? ` ss:MergeAcross="${span.colSpan - 1}" ss:MergeDown="${span.rowSpan - 1}"`
+                  : "";
+              return `<Cell${formulaAttr}${mergeAttr}><Data ss:Type="${type}">${escapeXml(text)}</Data></Cell>`;
             })
             .join("");
           return elem("Row", null, raw(cells));
         })
         .join("");
+      const freeze = normalizeFreeze(sheet.options.freeze ?? options.freeze);
+      const viewXml =
+        freeze && (freeze.row > 1 || freeze.col > 1)
+          ? elem(
+              "WorksheetView",
+              null,
+              raw(
+                elem("Pane", {
+                  NumberOfColumnsFrozen: freeze.col - 1 || undefined,
+                  NumberOfRowsFrozen: freeze.row - 1 || undefined,
+                  ActivePane:
+                    freeze.col > 1 && freeze.row > 1
+                      ? "bottomRight"
+                      : freeze.row > 1
+                        ? "bottomLeft"
+                        : "topRight",
+                  State: "frozen",
+                })
+              )
+            )
+          : "";
       return elem(
         "Worksheet",
         { "ss:Name": sheet.name },
-        raw(elem("Table", null, raw(rowsXml)))
+        raw(viewXml + elem("Table", null, raw(rowsXml)))
       );
     })
     .join("");
@@ -401,6 +626,7 @@ export async function readExcelXml(
     const name = ws.attrs["ss:Name"] || ws.attrs.Name || ws.attrs.name || `Sheet${wsIdx + 1}`;
     const table = find(ws, "Table");
     const rows: unknown[][] = [];
+    const merges: string[] = [];
     let maxCol = 0;
     if (table) {
       let nextRowIndex = 1;
@@ -434,6 +660,15 @@ export async function readExcelXml(
           if (options.formulas && formula) {
             value = { v: value, f: String(formula).replace(/^=/, "") };
           }
+          const mergeAcross =
+            parseInt(cellNode.attrs["ss:MergeAcross"] || cellNode.attrs.MergeAcross || "0", 10) || 0;
+          const mergeDown =
+            parseInt(cellNode.attrs["ss:MergeDown"] || cellNode.attrs.MergeDown || "0", 10) || 0;
+          if (mergeAcross > 0 || mergeDown > 0) {
+            merges.push(
+              `${colToLetter(colNumber)}${rowNumber}:${colToLetter(colNumber + mergeAcross)}${rowNumber + mergeDown}`
+            );
+          }
           row[colNumber - 1] = value;
           if (colNumber > maxCol) maxCol = colNumber;
         }
@@ -445,9 +680,22 @@ export async function readExcelXml(
       for (let c = 0; c < row.length; c++) out[c] = row[c] ?? null;
       return out;
     });
+    let freeze: { col: number; row: number; ref: string } | null = null;
+    const pane = child(find(ws, "WorksheetView"), "Pane");
+    if (pane && (pane.attrs.State || pane.attrs.state) === "frozen") {
+      const xSplit = parseInt(pane.attrs.NumberOfColumnsFrozen || "0", 10) || 0;
+      const ySplit = parseInt(pane.attrs.NumberOfRowsFrozen || "0", 10) || 0;
+      if (xSplit > 0 || ySplit > 0) {
+        freeze = {
+          col: xSplit + 1,
+          row: ySplit + 1,
+          ref: `${colToLetter(xSplit + 1)}${ySplit + 1}`,
+        };
+      }
+    }
     return {
-      name, rows: dense, merges: [] as string[], freeze: null, dimension: null, columns: [],
-      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [],
+      name, rows: dense, merges, freeze, dimension: null, columns: [],
+      comments: [], images: [], charts: [], hyperlinks: [], dataValidations: [], conditionalFormatting: [],
     };
   });
   return { sheetNames: sheets.map((s) => s.name), sheets, charts: [], props: {} };

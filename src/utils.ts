@@ -37,11 +37,20 @@ const EXCEL_EPOCH = Date.UTC(1899, 11, 30);
 const DAY_MS = 86400000;
 
 export function dateToSerial(date: Date): number {
-  return (date.getTime() - EXCEL_EPOCH) / DAY_MS;
+  const totalDays = (date.getTime() - EXCEL_EPOCH) / DAY_MS;
+  // Excel's 1900 leap-year bug: serials 1..60 are one less than the plain
+  // epoch difference (serial 60 is the phantom 1900-02-29). Mirrors
+  // openpyxl's to_excel adjustment for whole days in (0, 60].
+  const wholeDays = Math.floor(totalDays);
+  return wholeDays > 0 && wholeDays <= 60 ? totalDays - 1 : totalDays;
 }
 
 export function serialToDate(serial: number): Date {
-  return new Date(Math.round(EXCEL_EPOCH + serial * DAY_MS));
+  // Inverse of dateToSerial: serials in [0, 60) sit one day later than the
+  // plain epoch mapping. Serial 60 (phantom day) maps to 1900-02-28, the
+  // same date as serial 59, matching openpyxl's from_excel.
+  const adjusted = serial >= 0 && serial < 60 ? serial + 1 : serial;
+  return new Date(Math.round(EXCEL_EPOCH + adjusted * DAY_MS));
 }
 
 /** Built-in Excel number-format ids that represent dates/times. */
@@ -107,9 +116,29 @@ export interface CellRef {
 }
 
 export function parseCellRef(ref: string): CellRef | null {
-  const m = /^([A-Z]+)(\d+)$/i.exec(String(ref).trim());
-  if (!m) return null;
-  return { col: letterToCol(m[1]), row: parseInt(m[2], 10) };
+  const text = String(ref).trim();
+  let col = 0;
+  let i = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    const letter =
+      code >= 65 && code <= 90 ? code - 64 : code >= 97 && code <= 122 ? code - 96 : 0;
+    if (letter === 0) break;
+    col = col * 26 + letter;
+    i++;
+  }
+  if (i === 0) return null;
+  let row = 0;
+  let digits = 0;
+  while (i < text.length) {
+    const code = text.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+    row = row * 10 + (code - 48);
+    digits++;
+    i++;
+  }
+  if (digits === 0) return null;
+  return { col, row };
 }
 
 export function cellRef(col: number, row: number): string {

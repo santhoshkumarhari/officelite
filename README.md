@@ -18,7 +18,7 @@ Replaces the usual pile of libraries in one install:
 - **Zero runtime dependencies.** TypeScript and Node types are dev-only.
 - **Node, browsers, Deno, Bun.** No Node built-ins in the core paths.
 - **Typed.** Full `.d.ts` generated from strict TypeScript sources.
-- **Tree-shakeable.** Every format is its own ES module (`@officelite/officelite/dist/csv.js` is ≈ 9 KB); the root entry is side-effect free.
+- **Tree-shakeable.** Every format is its own ES module (`@officelite/officelite/dist/csv.js` is ≈ 18 KB); the root entry is side-effect free.
 - **Customisable everywhere:** per-call options, global `configure()`, named-style overrides, cell hooks, raw ZIP-part overrides, format plugins.
 
 ## Install
@@ -162,7 +162,7 @@ await convert(docxBuf, { to: "md" });
 
 Supported conversion paths include csv/tsv/json/xml ↔ xlsx/ods, docx →
 html/md/txt/pdf/xlsx, pptx → text/json/xlsx/docx, pdf → text/lines, and
-image → png/svg/jpg (JPEG needs a browser canvas; PNG/GIF/SVG work in Node).
+image → png/svg/jpg (pure JS in Node and browsers; SVG rasterisation needs a browser canvas).
 
 ## Customisation & overrides
 
@@ -193,6 +193,9 @@ npx --package=@officelite/officelite officelite convert report.docx report.md
 npx --package=@officelite/officelite officelite convert sheet.xlsx data.csv --sheet 0
 npx --package=@officelite/officelite officelite info deck.pptx
 ```
+
+Flags accept both `--sheet 1` and `--sheet=1` forms (sheet index or name).
+`info` prints an `error` field and exits non-zero for unreadable files.
 
 ## Browser usage
 
@@ -244,18 +247,20 @@ See [`examples/browser-iife.html`](examples/browser-iife.html).
 
 | Format | Read | Write | Notes |
 |---|---|---|---|
-| XLSX (.xlsx/.xlsm) | ✓ | ✓ | styles, formulas, dates, merges, freeze, filters, comments + images + data-validations (read/write), charts + hyperlinks (read) |
-| ODS (.ods) | ✓ | ✓ | LibreOffice/OpenOffice/Excel |
-| Excel XML (.xml, 2003) | ✓ | ✓ | SpreadsheetML |
-| CSV / TSV | ✓ | ✓ | auto-delimiter, BOM, dynamic typing, generator/iterable rows |
-| DOCX | ✓ | ✓ | headings, lists, tables, styles, page setup, headers/footers + footnotes/endnotes (read/write) |
-| PPTX | ✓ | ✓ | layouts, shapes, tables, images, speaker notes + media (read/write) |
-| PDF | ✓ (text) | ✓ (text) | 1.4 writer; reader handles FlateDecode streams, hex strings, ToUnicode CMaps, image/annotation listing |
+| XLSX (.xlsx/.xlsm) | ✓ | ✓ | styles, formulas, dates, merges, freeze, filters, comments + images + data-validations + hyperlinks + conditional formatting (read/write), charts (read) |
+| ODS (.ods) | ✓ | ✓ | LibreOffice/OpenOffice/Excel; merges + freeze panes (read/write) |
+| Excel XML (.xml, 2003) | ✓ | ✓ | SpreadsheetML; merges + freeze panes (read/write) |
+| CSV / TSV | ✓ | ✓ | auto-delimiter, BOM, dynamic typing, duplicate headers renamed, generator/iterable rows, streaming parse of chunked input |
+| DOCX | ✓ | ✓ | headings, lists, tables, styles, page setup, headers/footers + footnotes/endnotes + hyperlinks + images (read/write) |
+| PPTX | ✓ | ✓ | layouts, shapes (geometry/fill/line/rotation read back), tables, images, speaker notes + media (read/write) |
+| PDF | ✓ (text) | ✓ (text) | 1.4 writer; reader handles FlateDecode streams, compressed object streams (ObjStm), hex strings, ToUnicode CMaps, image/annotation/form-field listing |
 | XML / JSON | ✓ | ✓ | generic + row/object mapping |
 | PNG | ✓ | ✓ | gray/RGB/palette/RGBA, 1–16-bit, incl. Adam7 interlaced |
 | GIF | ✓ (1st frame) | — | pure-JS LZW decode in Node |
 | SVG | ✓ (info/text) | ✓ | shapes + tables; rasterising SVG needs a browser |
-| JPEG/WebP/BMP | sniff + browser decode | browser JPEG | see limitations |
+| JPEG | ✓ | ✓ | pure-JS decode (sequential + progressive) and baseline encode in Node and browsers |
+| BMP | ✓ | — (decode only) | pure-JS uncompressed decode (1/4/8/24/32 bpp) |
+| WebP | sniff + browser decode | browser | see limitations |
 | ZIP / gzip / DEFLATE / zlib | ✓ | ✓ | stored or deflated entries, ZIP64 read |
 
 **Legacy binary formats** (.doc/.xls/.ppt, Office 97–2003) are detected and
@@ -269,33 +274,48 @@ everything since Office 2007 (and the text/XML formats above) is covered.
 - XLSX: charts are read (summaries) but not written; no pivots. Macros
   (.xlsm) read but VBA parts are not preserved on write.
 - Embedded OLE objects are not surfaced by any reader.
-- PDF writer uses the standard-14 Helvetica family (Latin-1); the reader
-  decodes CID text through ToUnicode CMaps when present and is otherwise
-  best-effort for subset-encoded documents.
-- JPEG encode/decode and SVG rasterisation require the browser Canvas API;
-  in Node use PNG (lossless, pure JS) or GIF decode.
+- PDF writer uses the standard-14 Helvetica family (Latin-1); common
+  punctuation outside Latin-1 is transliterated, anything else is rejected
+  with an error rather than silently corrupted. The reader decodes CID
+  text through ToUnicode CMaps when present and is otherwise best-effort
+  for subset-encoded documents. Encrypted PDFs are rejected with a clear
+  error.
+- JPEG decode (sequential and progressive Huffman) and baseline JPEG
+  encode are pure JS everywhere. Arithmetic-coded JPEGs decode only via
+  browser Canvas. SVG rasterisation also requires browser Canvas.
 
 ## Security
 
 Zero runtime dependencies (`npm audit` clean), CRC-verified ZIP reading,
-zip-bomb limits (`maxBytes`, `maxUncompressedBytes`, `maxEntries`), no XXE
-(the XML parser never expands custom entities or fetches externals),
-prototype-pollution-safe header handling, and optional CSV formula-injection
-sanitising (`sanitizeFormulas`). See [SECURITY.md](SECURITY.md). ZIP entry
-names are never used as filesystem paths.
+and zip-bomb limits with safe defaults: `zipRead` caps total uncompressed
+size at 512 MB and 100,000 entries, and `inflate`/`gunzip` cap output at
+512 MB (pass `Infinity` to disable; `maxBytes`, `maxUncompressedBytes`,
+and `maxEntries` override). Format readers only decompress parts they
+surface — XLSX skips macros/embeddings, DOCX reads `word/media/` for
+images but skips embedded OLE objects, ODS skips embedded media.
+No XXE (the XML parser never expands custom entities or fetches
+externals), prototype-pollution-safe header handling, and optional CSV
+formula-injection sanitising (`sanitizeFormulas`). See
+[SECURITY.md](SECURITY.md). ZIP entry names are never used as filesystem
+paths, and `zip.write` rejects duplicate entry names.
 
 ## Size & performance
 
-Unminified ESM in `dist/*.js` totals ≈ 325 KB across all formats, with a
-≈ 301 KB CommonJS twin in `dist/cjs/`; import only what you need
-(`@officelite/officelite/dist/csv.js` ≈ 9 KB, `dist/zip.js` ≈ 26 KB). The single-file
-browser bundles are ≈ 280 KB (IIFE) and ≈ 265 KB (UMD) unminified, and the
-packed tarball (dist + bin + README) is ≈ 433 KB. Size budgets for each
+Unminified ESM in `dist/*.js` totals ≈ 468 KB across all formats, with a
+≈ 421 KB CommonJS twin in `dist/cjs/`; import only what you need
+(`@officelite/officelite/dist/csv.js` ≈ 18 KB, `dist/zip.js` ≈ 32 KB). The single-file
+browser bundles are ≈ 402 KB (IIFE) and ≈ 380 KB (UMD) unminified, and the
+packed tarball (dist + bin + README) is ≈ 606 KB. Size budgets for each
 artefact are enforced by `scripts/check-size.mjs` during every build, so
 growth is always a deliberate change. DEFLATE compression is a
-greedy LZ77 + fixed-Huffman encoder (real compression, pure JS); PNG
-encoding picks the best filter per row. Readers validate CRCs and honour
-size caps so hostile files fail fast instead of exhausting memory.
+hash-chain LZ77 + fixed-Huffman encoder and inflate uses canonical
+Huffman decoding over a buffered bit reader (both pure JS, tuned for
+speed: ≈ 50 ms to deflate and ≈ 15 ms to inflate 2 MB in local
+micro-benchmarks; a 50,000-row XLSX writes in under a second locally). PNG encoding
+picks the best filter per row with early-exit scoring. Readers validate
+CRCs and honour default size caps so hostile files fail fast instead of
+exhausting memory, and format sniffing lists ZIP entries without
+decompressing them.
 
 ## Development
 

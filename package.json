@@ -1,6 +1,6 @@
 {
   "name": "@officelite/officelite",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lightweight zero-dependency office file toolkit: read/write XLSX, DOCX, PPTX, PDF, CSV, XML and images in Node and browsers.",
   "license": "MIT",
   "homepage": "https://github.com/santhoshkumarhari/officelite#readme",
@@ -49,7 +49,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && node scripts/build-cjs.mjs && node scripts/bundle-browser.mjs && node scripts/check-size.mjs",
+    "build": "tsc -p tsconfig.json && node scripts/stamp-version.mjs && node scripts/build-cjs.mjs && node scripts/bundle-browser.mjs && node scripts/check-size.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:size": "node scripts/check-size.mjs",
     "check:package": "publint && attw --pack . --exclude-entrypoints ./dist/officelite.umd.cjs",

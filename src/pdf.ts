@@ -71,11 +71,24 @@ export interface PdfAnnotation {
   title?: string;
 }
 
+export interface PdfFormField {
+  /** Object number of the field dictionary. */
+  object: number;
+  /** Partial field name (/T). */
+  name: string;
+  /** Field type (/FT), e.g. "Tx", "Btn", "Ch", "Sig"; "unknown" when inherited/absent. */
+  type: string;
+  /** Field value (/V): string, name, number, boolean, or array of strings; omitted when unset. */
+  value?: string | number | boolean | string[];
+}
+
 export interface PdfDocument {
   text: string;
   pages: string[];
   images: PdfImageInfo[];
   annotations: PdfAnnotation[];
+  /** AcroForm fields found (/T named field dictionaries); empty when none. */
+  fields: PdfFormField[];
 }
 
 const NAMED_COLORS: Record<string, [number, number, number]> = {
@@ -108,13 +121,42 @@ function fmtNum(n: number): string {
   return String(Math.round(n * 1000) / 1000);
 }
 
+const PDF_ASCII_EQUIVALENTS: Record<string, string> = {
+  "—": "-", "–": "-", "−": "-",
+  "‘": "'", "’": "'", "‚": "'", "`": "'",
+  "“": '"', "”": '"', "„": '"',
+  "…": "...", "•": "-",
+  "€": "EUR",
+  "→": "->", "←": "<-", "↔": "<->",
+  "≥": ">=", "≤": "<=", "≠": "!=",
+  "∞": "inf",
+};
+
 function sanitizePdfText(text: string): string {
-  // Standard 14 fonts use WinAnsiEncoding; characters outside Latin-1
-  // are replaced with '?'.
+  // Standard 14 fonts use WinAnsiEncoding (Latin-1 range). Common
+  // punctuation is transliterated to ASCII; anything else outside
+  // Latin-1 is an error rather than silent '?' corruption.
   let out = "";
+  const unsupported: string[] = [];
   for (const ch of text) {
+    const equivalent = PDF_ASCII_EQUIVALENTS[ch];
+    if (equivalent != null) {
+      out += equivalent;
+      continue;
+    }
     const code = ch.codePointAt(0) ?? 63;
-    out += code <= 255 ? ch : "?";
+    if (code <= 255) {
+      out += ch;
+    } else if (!unsupported.includes(ch)) {
+      unsupported.push(ch);
+    }
+  }
+  if (unsupported.length > 0) {
+    const shown = unsupported.slice(0, 5).join(" ");
+    throw new Error(
+      `pdf.write: text contains characters not representable with the standard PDF fonts: ${shown}. ` +
+        "Use Latin-1/WinAnsi text, or remove the unsupported characters."
+    );
   }
   return out;
 }
@@ -644,6 +686,65 @@ function extractStreams(
   return streams;
 }
 
+/**
+ * Decode compressed object streams (/Type /ObjStm) into a map of
+ * object number -> body text, so objects stored there (pages, fonts,
+ * annotations) are visible to the same regex scans as plain objects.
+ */
+function parseObjectStreams(bytes: Uint8Array, maxBytes: number): Map<number, string> {
+  const text = bytesToLatin1(bytes);
+  const objects = new Map<number, string>();
+  const objRe = /(\d+)\s+(\d+)\s+obj/g;
+  let m: RegExpExecArray | null;
+  const starts: Array<{ start: number }> = [];
+  while ((m = objRe.exec(text))) starts.push({ start: m.index });
+  for (let i = 0; i < starts.length; i++) {
+    const start = starts[i].start;
+    const end = i + 1 < starts.length ? starts[i + 1].start : text.length;
+    const slice = text.slice(start, end);
+    const streamIdx = slice.indexOf("stream");
+    if (streamIdx === -1) continue;
+    const dict = slice.slice(0, streamIdx);
+    if (!/\/Type\s*\/ObjStm\b/.test(dict)) continue;
+    const count = intField(dict, "N") ?? 0;
+    const first = intField(dict, "First") ?? 0;
+    if (count <= 0 || first <= 0) continue;
+    let dataStart = start + streamIdx + "stream".length;
+    if (text[dataStart] === "\r") dataStart++;
+    if (text[dataStart] === "\n") dataStart++;
+    const endIdx = text.indexOf("endstream", dataStart);
+    if (endIdx === -1) continue;
+    let dataEnd = endIdx;
+    if (text[dataEnd - 1] === "\n") dataEnd--;
+    if (text[dataEnd - 1] === "\r") dataEnd--;
+    const raw = bytes.subarray(dataStart, dataEnd);
+    let decoded: Uint8Array = raw;
+    if (/FlateDecode/.test(dict)) {
+      try {
+        decoded = inflate(raw.subarray(2), { maxBytes });
+      } catch {
+        try {
+          decoded = inflate(raw, { maxBytes });
+        } catch {
+          continue;
+        }
+      }
+    }
+    const body = bytesToLatin1(decoded);
+    if (first >= body.length) continue;
+    const pairs = [...body.slice(0, first).matchAll(/(\d+)\s+(\d+)/g)]
+      .slice(0, count)
+      .map((x) => ({ num: parseInt(x[1], 10), off: parseInt(x[2], 10) }))
+      .sort((a, b) => a.off - b.off);
+    pairs.forEach((pair, j) => {
+      const s = first + pair.off;
+      const e = j + 1 < pairs.length ? first + pairs[j + 1].off : body.length;
+      if (s >= 0 && e > s && s < body.length) objects.set(pair.num, body.slice(s, Math.min(e, body.length)));
+    });
+  }
+  return objects;
+}
+
 function intField(dict: string, name: string): number | undefined {
   const m = dict.match(new RegExp(`/\\b${name}\\s+(-?\\d+)`));
   if (!m) return undefined;
@@ -720,6 +821,43 @@ function extractPdfAnnotations(latin: string): PdfAnnotation[] {
   return annotations;
 }
 
+/** Extract AcroForm fields: dictionaries carrying a partial name (/T). */
+function extractPdfFormFields(latin: string): PdfFormField[] {
+  const fields: PdfFormField[] = [];
+  const objRe = /(\d+)\s+0\s+obj([\s\S]*?)endobj/g;
+  let m: RegExpExecArray | null;
+  while ((m = objRe.exec(latin))) {
+    const body = m[2];
+    const name = pdfDictString(body, "T");
+    if (name === undefined) continue;
+    const type = body.match(/\/FT\s*\/([A-Za-z0-9]+)/)?.[1] ?? "unknown";
+    const field: PdfFormField = { object: parseInt(m[1], 10), name, type };
+    const valueText = pdfDictString(body, "V");
+    if (valueText !== undefined) {
+      field.value = valueText;
+    } else {
+      const nameVal = body.match(/\/V\s*\/([^\s/<>\[\]()]+)/)?.[1];
+      const numVal = body.match(/\/V\s*(-?\d+(?:\.\d+)?)(?![\d.])/);
+      const boolVal = body.match(/\/V\s*(true|false)\b/);
+      const arrMatch = body.match(/\/V\s*\[((?:[^\[\]]|\([^()]*\))*\]\s*)/);
+      if (nameVal !== undefined) field.value = nameVal;
+      else if (boolVal) field.value = boolVal[1] === "true";
+      else if (numVal) field.value = parseFloat(numVal[1]);
+      else if (arrMatch) {
+        const items: string[] = [];
+        const tokRe = /\(((?:\\.|[^()\\])*)\)|<([0-9a-fA-F\s]+)>/g;
+        let t: RegExpExecArray | null;
+        while ((t = tokRe.exec(arrMatch[1]))) {
+          items.push(t[1] !== undefined ? decodePdfStringLiteral(t[1]) : decodePdfHexString(t[2]));
+        }
+        if (items.length > 0) field.value = items;
+      }
+    }
+    fields.push(field);
+  }
+  return fields;
+}
+
 function buildFontCmaps(latin: string, streams: Map<number, string>): Map<number, PdfCMap> {
   const byFont = new Map<number, PdfCMap>();
   const objRe = /(\d+)\s+0\s+obj([\s\S]*?)endobj/g;
@@ -772,7 +910,26 @@ export async function readPdf(
   if (!head.includes("%PDF")) throw new Error("pdf.read: not a PDF file (%PDF header missing)");
   const maxBytes = options.maxBytes ?? 64 * 1024 * 1024;
   const streams = extractStreams(bytes, maxBytes);
-  const latin = bytesToLatin1(bytes);
+  // Objects inside compressed object streams are invisible in the raw
+  // text; append them as synthetic plain objects so every scan below
+  // (Pages/Kids, page bodies, fonts, annotations) sees them too.
+  const compressed = parseObjectStreams(bytes, maxBytes);
+  const synthetic = [...compressed.entries()]
+    .map(([num, body]) => `${num} 0 obj\n${body}\nendobj`)
+    .join("\n");
+  const latin = bytesToLatin1(bytes) + (synthetic ? `\n${synthetic}\n` : "");
+  // Encrypted files scramble strings/streams; refuse loudly instead of
+  // returning gibberish. Only trailer / xref-stream dictionaries count,
+  // so the literal text "/Encrypt …" inside page content cannot trip it.
+  const encryptRe = /\/Encrypt\s+\d+\s+\d+\s+R/;
+  const trailerIdx = latin.lastIndexOf("trailer");
+  const inTrailer = trailerIdx !== -1 && encryptRe.test(latin.slice(trailerIdx));
+  const inXrefStream =
+    !inTrailer &&
+    [...latin.matchAll(/<<[^>]*>>\s*stream/g)].some((m) => encryptRe.test(m[0]));
+  if (inTrailer || inXrefStream) {
+    throw new Error("pdf.read: encrypted PDFs are not supported (decrypt the file first)");
+  }
 
   // Order pages by the Pages object's Kids list when available.
   const pages: string[] = [];
@@ -826,6 +983,7 @@ export async function readPdf(
     pages,
     images: extractPdfImages(latin),
     annotations: extractPdfAnnotations(latin),
+    fields: extractPdfFormFields(latin),
   };
 }
 

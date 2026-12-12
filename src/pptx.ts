@@ -10,7 +10,7 @@
  *
  * Read returns slide texts, shapes, and tables.
  */
-import { zipRead, zipWrite, zipGetText, toBytes, type BytesInput } from "./zip.js";
+import { zipReadFiltered, zipWrite, zipGetText, toBytes, type BytesInput } from "./zip.js";
 import {
   elem,
   raw,
@@ -62,6 +62,8 @@ export interface PptxShape {
   fontFace?: string;
   align?: string;
   valign?: string;
+  /** Rotation in degrees clockwise. */
+  rotation?: number;
   data?: BytesInput;
   image?: BytesInput;
   format?: string;
@@ -112,11 +114,21 @@ export interface PptxWriteOptions {
 
 export interface PptxReadShape {
   name?: string;
+  /** Preset geometry name from `prst`, e.g. "roundRect", "ellipse". */
+  type?: string;
   text: string;
   x?: number;
   y?: number;
   w?: number;
   h?: number;
+  /** Solid fill colour (srgb hex), when the shape has one. */
+  fill?: string;
+  /** Outline colour, when the shape has a solid line. */
+  line?: string;
+  /** Outline width in points, when set. */
+  lineWidth?: number;
+  /** Rotation in degrees, when set. */
+  rotation?: number;
 }
 
 export interface PptxReadImage {
@@ -334,7 +346,7 @@ function spPrXml(
 ): string {
   const xfrm = elem(
     "a:xfrm",
-    null,
+    shape.rotation != null ? { rot: Math.round(shape.rotation * 60000) } : null,
     raw(
       elem("a:off", { x: emu(shape.x || 0), y: emu(shape.y || 0) }) +
         elem("a:ext", { cx: emu(shape.w || 1), cy: emu(shape.h || 1) })
@@ -1046,6 +1058,19 @@ function emuToInches(v: string | undefined): number | undefined {
   return Number.isFinite(n) ? Math.round((n / EMU_PER_INCH) * 1000) / 1000 : undefined;
 }
 
+function solidFillColor(parent: XmlNode | null | undefined): string | undefined {
+  if (!parent) return undefined;
+  const fill = child(parent, "solidFill");
+  if (!fill) return undefined;
+  const srgb = child(fill, "srgbClr");
+  if (srgb?.attrs.val) return srgb.attrs.val;
+  const sys = child(fill, "sysClr");
+  if (sys?.attrs.lastClr) return sys.attrs.lastClr;
+  const scheme = child(fill, "schemeClr");
+  if (scheme?.attrs.val) return `scheme:${scheme.attrs.val}`;
+  return undefined;
+}
+
 function parseSlide(
   slideXmlText: string
 ): { shapes: PptxReadShape[]; tables: string[][][] } {
@@ -1058,14 +1083,31 @@ function parseSlide(
     const xfrm = find(sp, "xfrm");
     const off = child(xfrm, "off");
     const ext = child(xfrm, "ext");
-    shapes.push({
+    const spPr = child(sp, "spPr");
+    const shape: PptxReadShape = {
       name: cNvPr?.attrs.name,
       text: shapeText(sp),
       x: emuToInches(off?.attrs.x),
       y: emuToInches(off?.attrs.y),
       w: emuToInches(ext?.attrs.cx),
       h: emuToInches(ext?.attrs.cy),
-    });
+    };
+    const prst = spPr ? child(spPr, "prstGeom")?.attrs.prst : undefined;
+    if (prst) shape.type = prst;
+    const fill = solidFillColor(spPr);
+    if (fill) shape.fill = fill;
+    const ln = spPr ? child(spPr, "ln") : null;
+    const line = solidFillColor(ln);
+    if (line) shape.line = line;
+    if (ln?.attrs.w) {
+      const pts = parseInt(ln.attrs.w, 10) / 12700;
+      if (Number.isFinite(pts)) shape.lineWidth = Math.round(pts * 100) / 100;
+    }
+    if (xfrm?.attrs.rot) {
+      const deg = parseInt(xfrm.attrs.rot, 10) / 60000;
+      if (Number.isFinite(deg) && deg !== 0) shape.rotation = deg;
+    }
+    shapes.push(shape);
   }
   for (const frame of findAll(root, "graphicFrame")) {
     const tbl = find(frame, "tbl");
@@ -1089,6 +1131,9 @@ function parseSlide(
 export interface PptxReadOptions {
   /** Attach embedded image bytes per slide (default true). */
   includeImages?: boolean;
+  /** ZIP safety limits (defaults: 512 MB total uncompressed, 100000 entries). */
+  maxUncompressedBytes?: number;
+  maxEntries?: number;
   [key: string]: unknown;
 }
 
@@ -1099,7 +1144,15 @@ export async function readPptx(
   const bytes = await toBytesAsync(input);
   let files: Map<string, Uint8Array>;
   try {
-    files = zipRead(bytes).files;
+    files = zipReadFiltered(bytes, {
+      maxUncompressedBytes: options.maxUncompressedBytes,
+      maxEntries: options.maxEntries,
+      accept: (name) => {
+        if (name.startsWith("ppt/embeddings/")) return false;
+        if (options.includeImages === false && name.startsWith("ppt/media/")) return false;
+        return true;
+      },
+    }).files;
   } catch (err) {
     throw new Error(`pptx.read: ${(err as Error).message}`);
   }

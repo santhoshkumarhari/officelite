@@ -5,3 +5,4 @@ dist/
 examples/output/
 *.log
 *.tgz
+HANDOFF.md

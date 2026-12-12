@@ -78,6 +78,9 @@ export function dynamicType(value: string): unknown {
   if (value === "true") return true;
   if (value === "false") return false;
   if (NUMERIC_RE.test(value.trim()) && value.trim() !== "") {
+    // Keep identifiers such as "0123" or "00100" as strings; converting
+    // them would silently lose the leading zeros.
+    if (/^[+-]?0\d/.test(value.trim())) return value;
     const num = Number(value);
     if (Number.isFinite(num)) return num;
   }
@@ -134,7 +137,10 @@ export function parseCsv(
         field += ch;
         i++;
       }
-    } else if (ch === quoteChar && field === "") {
+    } else if (ch === quoteChar && field.trim() === "") {
+      // A quote after only whitespace (e.g. `a, "b,c"`) still opens a
+      // quoted field; the preceding whitespace is not part of the value.
+      field = "";
       inQuotes = true;
       fieldQuoted = true;
       i++;
@@ -164,35 +170,63 @@ export function parseCsv(
     return rows.map((r: string[]) => r.map(convert));
   }
   if (rows.length === 0) return [];
-  const headers = rows[0].map((h: string) => String(h));
-  const objects: CsvObject[] = rows.slice(1).map((r: string[]) => {
-    const obj: CsvObject = {};
-    headers.forEach((h: string, idx: number) => {
-      const headerValue = convert(r[idx] ?? "");
-      if (h === "__proto__") {
-        Object.defineProperty(obj, h, {
-          value: headerValue,
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      } else {
-        obj[h] = headerValue;
-      }
-    });
-    // Extra columns beyond the header get generated keys.
-    for (let idx = headers.length; idx < r.length; idx++) {
-      obj[`column_${idx + 1}`] = convert(r[idx]);
+  const headers = dedupeHeaders(rows[0]);
+  return rows.slice(1).map((r: string[]) => rowToObject(headers, r, convert));
+}
+
+/** Rename duplicate headers (a, a -> a, a_2) instead of silently overwriting. */
+function dedupeHeaders(headerRow: string[]): string[] {
+  const usedHeaders = new Set<string>();
+  return headerRow.map((h: string) => {
+    const base = String(h);
+    let name = base;
+    let suffix = 2;
+    while (usedHeaders.has(name)) {
+      name = `${base}_${suffix}`;
+      suffix++;
     }
-    return obj;
+    usedHeaders.add(name);
+    return name;
   });
-  return objects;
+}
+
+function rowToObject(
+  headers: string[],
+  r: string[],
+  convert: (value: string) => unknown
+): CsvObject {
+  const obj: CsvObject = {};
+  headers.forEach((h: string, idx: number) => {
+    const headerValue = convert(r[idx] ?? "");
+    if (h === "__proto__") {
+      Object.defineProperty(obj, h, {
+        value: headerValue,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      obj[h] = headerValue;
+    }
+  });
+  // Extra columns beyond the header get generated keys.
+  for (let idx = headers.length; idx < r.length; idx++) {
+    obj[`column_${idx + 1}`] = convert(r[idx]);
+  }
+  return obj;
 }
 
 function escapeField(value: unknown, options: CsvStringifyOptions): string {
   const delimiter = options.delimiter ?? ",";
   const quoteChar = options.quoteChar ?? '"';
-  let text = value == null ? "" : String(value);
+  let text =
+    value == null
+      ? ""
+      : value instanceof Date
+        ? value.toISOString()
+        : typeof value === "object"
+          ? (JSON.stringify(value) ?? "")
+          : String(value);
   if (
     options.sanitizeFormulas &&
     typeof value === "string" &&
@@ -304,8 +338,263 @@ export function parseCsvObjects(
   return parseCsv(text, { ...options, header: true }) as CsvObject[];
 }
 
+export type CsvChunk = string | Uint8Array;
+export type CsvChunkSource = AsyncIterable<CsvChunk> | Iterable<CsvChunk>;
+
+/**
+ * Incremental CSV state machine with the same semantics as parseCsv.
+ * A quote or CR at the end of a chunk is held until the next chunk
+ * ("" escape vs closing quote, CRLF vs lone CR) decides its meaning.
+ */
+class CsvStreamParser {
+  private row: string[] = [];
+  private field = "";
+  private inQuotes = false;
+  private fieldQuoted = false;
+  private pendingQuote = false;
+  private pendingCR = false;
+  private sawInput = false;
+  private lastWasBreak = false;
+
+  constructor(
+    private delimiter: string,
+    private quoteChar: string,
+    private skipEmptyLines: boolean
+  ) {}
+
+  feed(text: string): string[][] {
+    const rows: string[][] = [];
+    const pushField = (): void => {
+      this.row.push(this.field);
+      this.field = "";
+      this.fieldQuoted = false;
+    };
+    const pushRow = (): void => {
+      pushField();
+      const isEmpty = this.row.length === 1 && this.row[0] === "";
+      if (!(this.skipEmptyLines && isEmpty)) rows.push(this.row);
+      this.row = [];
+    };
+
+    let i = 0;
+    if (this.pendingQuote) {
+      if (text.length === 0) return rows;
+      this.pendingQuote = false;
+      if (text[0] === this.quoteChar) {
+        this.field += this.quoteChar;
+        i = 1;
+      } else {
+        this.inQuotes = false;
+      }
+      this.lastWasBreak = false;
+    } else if (this.pendingCR) {
+      if (text.length === 0) return rows;
+      this.pendingCR = false;
+      pushRow();
+      this.lastWasBreak = true;
+      if (text[0] === "\n") i = 1;
+    }
+    if (text.length > 0) this.sawInput = true;
+
+    while (i < text.length) {
+      const ch = text[i];
+      const last = i === text.length - 1;
+      if (this.inQuotes) {
+        if (ch === this.quoteChar) {
+          if (last) {
+            this.pendingQuote = true;
+            i++;
+          } else if (text[i + 1] === this.quoteChar) {
+            this.field += this.quoteChar;
+            i += 2;
+          } else {
+            this.inQuotes = false;
+            i++;
+          }
+        } else {
+          this.field += ch;
+          i++;
+        }
+        this.lastWasBreak = false;
+      } else if (ch === this.quoteChar && this.field.trim() === "") {
+        this.field = "";
+        this.inQuotes = true;
+        this.fieldQuoted = true;
+        this.lastWasBreak = false;
+        i++;
+      } else if (ch === this.delimiter) {
+        pushField();
+        this.lastWasBreak = false;
+        i++;
+      } else if (ch === "\r") {
+        if (last) {
+          this.pendingCR = true;
+          i++;
+        } else {
+          pushRow();
+          this.lastWasBreak = true;
+          i += text[i + 1] === "\n" ? 2 : 1;
+        }
+      } else if (ch === "\n") {
+        pushRow();
+        this.lastWasBreak = true;
+        i++;
+      } else {
+        this.field += ch;
+        this.lastWasBreak = false;
+        i++;
+      }
+    }
+    return rows;
+  }
+
+  finish(): string[][] {
+    const rows: string[][] = [];
+    const pushRow = (): void => {
+      this.row.push(this.field);
+      this.field = "";
+      this.fieldQuoted = false;
+      const isEmpty = this.row.length === 1 && this.row[0] === "";
+      if (!(this.skipEmptyLines && isEmpty)) rows.push(this.row);
+      this.row = [];
+    };
+    if (this.pendingCR) {
+      this.pendingCR = false;
+      pushRow();
+      return rows;
+    }
+    // A quote held at EOF is a closing quote (parseCsv sees undefined next).
+    this.pendingQuote = false;
+    this.inQuotes = false;
+    if (this.field.length > 0 || this.row.length > 0 || this.fieldQuoted) pushRow();
+    else if (this.sawInput && !this.lastWasBreak) pushRow();
+    return rows;
+  }
+}
+
+function latin1BytesToString(bytes: Uint8Array): string {
+  let out = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    out += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return out;
+}
+
+/**
+ * Parse CSV from a sync or async iterable of string/Uint8Array chunks,
+ * yielding one row at a time (objects when `header: true`).
+ * Semantics match parseCsv for every chunking, including splits inside
+ * "" escapes, CRLF pairs and multi-byte UTF-8 sequences.
+ */
+export async function* parseCsvStream(
+  source: CsvChunkSource,
+  options: CsvParseOptions = {}
+): AsyncGenerator<CsvRow | CsvObject, void, unknown> {
+  const quoteChar = options.quoteChar ?? '"';
+  const skipEmptyLines = options.skipEmptyLines !== false;
+  const convert = (value: string): unknown =>
+    options.dynamicTyping ? dynamicType(value) : value;
+
+  let parser: CsvStreamParser | null = null;
+  let detectBuffer = "";
+  let scanPos = 0;
+  if (options.delimiter && options.delimiter !== "auto") {
+    parser = new CsvStreamParser(options.delimiter, quoteChar, skipEmptyLines);
+  }
+  const decoder =
+    typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
+  let bomChecked = false;
+  let headers: string[] | null = null;
+  const out: Array<CsvRow | CsvObject> = [];
+
+  const emit = (rows: string[][]): void => {
+    for (const r of rows) {
+      if (!options.header) {
+        out.push(r.map(convert));
+      } else if (headers === null) {
+        headers = dedupeHeaders(r);
+      } else {
+        out.push(rowToObject(headers, r, convert));
+      }
+    }
+  };
+
+  const feedText = (text: string): void => {
+    if (text.length === 0) return;
+    if (!bomChecked) {
+      bomChecked = true;
+      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+      if (text.length === 0) return;
+    }
+    if (parser) {
+      emit(parser.feed(text));
+      return;
+    }
+    // Auto-delimiter: buffer until the first non-empty line is complete.
+    detectBuffer += text;
+    let pos = scanPos;
+    for (;;) {
+      let br = -1;
+      for (let k = pos; k < detectBuffer.length; k++) {
+        const c = detectBuffer[k];
+        if (c === "\n" || c === "\r") {
+          br = k;
+          break;
+        }
+      }
+      if (br === -1) break;
+      const line = detectBuffer.slice(pos, br);
+      if (line.trim() !== "") {
+        parser = new CsvStreamParser(detectDelimiter(line), quoteChar, skipEmptyLines);
+        const buffered = detectBuffer;
+        detectBuffer = "";
+        emit(parser.feed(buffered));
+        return;
+      }
+      pos = br + 1;
+      if (detectBuffer[br] === "\r" && detectBuffer[br + 1] === "\n") pos = br + 2;
+    }
+    scanPos = pos;
+  };
+
+  const drain = async function* (): AsyncGenerator<CsvRow | CsvObject, void, unknown> {
+    for (let k = 0; k < out.length; k++) yield out[k];
+    out.length = 0;
+  };
+
+  for await (const chunk of source as AsyncIterable<CsvChunk>) {
+    if (typeof chunk === "string") {
+      feedText(chunk);
+    } else if (chunk != null) {
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk as ArrayBuffer);
+      feedText(decoder ? decoder.decode(bytes, { stream: true }) : latin1BytesToString(bytes));
+    }
+    yield* drain();
+  }
+  if (decoder) feedText(decoder.decode());
+  if (!parser) {
+    parser = new CsvStreamParser(detectDelimiter(detectBuffer), quoteChar, skipEmptyLines);
+    emit(parser.feed(detectBuffer));
+  }
+  emit(parser.finish());
+  yield* drain();
+}
+
+/** Drain parseCsvStream into an array; same result as parseCsv. */
+export async function parseCsvAsync(
+  source: CsvChunkSource,
+  options: CsvParseOptions = {}
+): Promise<CsvRow[] | CsvObject[]> {
+  const rows: Array<CsvRow | CsvObject> = [];
+  for await (const row of parseCsvStream(source, options)) rows.push(row);
+  return rows as CsvRow[] | CsvObject[];
+}
+
 export const csv = {
   parse: parseCsv,
   stringify: stringifyCsv,
   parseObjects: parseCsvObjects,
+  parseStream: parseCsvStream,
+  parseAsync: parseCsvAsync,
 };

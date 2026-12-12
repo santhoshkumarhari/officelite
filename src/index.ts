@@ -16,8 +16,10 @@
  */
 import {
   zipRead,
+  zipReadFiltered,
   zipWrite,
-  zipGetText,
+  zipListNames,
+  zipReadEntryText,
   inflate,
   deflateCompress,
   zlibCompress,
@@ -25,6 +27,7 @@ import {
   gunzipDecompress,
   crc32,
   adler32,
+  decodeTextBytes,
   toBytes,
   type BytesInput,
 } from "./zip.js";
@@ -46,7 +49,7 @@ import {
   readFileBytes,
   isPlainObject,
 } from "./utils.js";
-import { parseCsv, stringifyCsv } from "./csv.js";
+import { parseCsv, parseCsvAsync, parseCsvStream, stringifyCsv } from "./csv.js";
 import { writeXlsx, writeXlsxAsync, readXlsx, rowsToObjects } from "./xlsx.js";
 import {
   writeDocx,
@@ -62,6 +65,9 @@ import { writeOds, readOds, writeExcelXml, readExcelXml } from "./ods.js";
 import {
   decodePng,
   encodePng,
+  decodeJpeg,
+  encodeJpeg,
+  decodeBmp,
   decodeImage,
   encodeImage,
   convertImage,
@@ -76,7 +82,7 @@ import {
   type ConvertImageOptions,
 } from "./image.js";
 
-export const version = "0.1.0";
+export const version = "__VERSION__";
 
 /* ------------------------------------------------------------------ */
 /* Global configuration                                                */
@@ -84,24 +90,49 @@ export const version = "0.1.0";
 
 let globalConfig: Record<string, unknown> = {};
 
+function cloneConfigValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(cloneConfigValue);
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = cloneConfigValue(entry);
+    return out;
+  }
+  return value;
+}
+
+function mergeConfigInto(target: Record<string, unknown>, source: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(source)) {
+    const existing = target[key];
+    if (isPlainObject(existing) && isPlainObject(value)) {
+      mergeConfigInto(existing as Record<string, unknown>, value as Record<string, unknown>);
+    } else {
+      target[key] = cloneConfigValue(value);
+    }
+  }
+}
+
 export function configure(defaults: Record<string, unknown>): Record<string, unknown> {
-  globalConfig = { ...globalConfig, ...(defaults || {}) };
+  // Deep-merge so setting one format option does not wipe sibling options
+  // configured earlier (e.g. xlsx.creator survives a later xlsx.title).
+  if (defaults) mergeConfigInto(globalConfig, defaults);
   return getConfig();
 }
 
 export function getConfig(): Record<string, unknown> {
-  return { ...globalConfig };
+  return cloneConfigValue(globalConfig) as Record<string, unknown>;
 }
 
 function withConfig<T extends Record<string, unknown>>(
   options: T | undefined,
   format?: string
 ): Record<string, unknown> {
-  const formatDefaults =
-    format && isPlainObject(globalConfig[format])
-      ? (globalConfig[format] as Record<string, unknown>)
-      : {};
-  return { ...globalConfig, ...formatDefaults, ...(options || {}) };
+  const merged = cloneConfigValue(globalConfig) as Record<string, unknown>;
+  if (format && isPlainObject(globalConfig[format])) {
+    for (const [key, value] of Object.entries(globalConfig[format] as Record<string, unknown>)) {
+      merged[key] = cloneConfigValue(value);
+    }
+  }
+  return { ...merged, ...(options || {}) };
 }
 
 /* ------------------------------------------------------------------ */
@@ -119,12 +150,25 @@ export interface FormatHandler {
 
 const formatRegistry = new Map<string, FormatHandler>();
 
+/** Restore built-in format handlers that were overridden or unregistered. */
+export function resetFormats(): void {
+  registerBuiltins();
+}
+
 export function registerFormat(name: string, handler: FormatHandler): void {
   if (!name || typeof name !== "string") throw new TypeError("registerFormat: name is required");
   if (!handler || typeof handler.parse !== "function" || typeof handler.stringify !== "function") {
     throw new TypeError("registerFormat: handler needs parse and stringify functions");
   }
-  formatRegistry.set(name.toLowerCase(), handler);
+  const normalized: FormatHandler = handler.extensions
+    ? {
+        ...handler,
+        extensions: handler.extensions.map((ext) =>
+          String(ext).toLowerCase().replace(/^\./, "")
+        ),
+      }
+    : handler;
+  formatRegistry.set(name.toLowerCase(), normalized);
 }
 
 export function unregisterFormat(name: string): boolean {
@@ -177,12 +221,31 @@ function xmlTagName(key: string): string {
   return tag || "field";
 }
 
+function xmlCellText(value: unknown): string {
+  if (value == null) return "";
+  if (value instanceof Date) return value.toISOString();
+  return String(value);
+}
+
+function xmlFieldXml(tag: string, value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.map((entry) => xmlFieldXml(tag, entry)).join("");
+  }
+  if (isPlainObject(value)) {
+    const inner = Object.entries(value)
+      .map(([k, v]) => xmlFieldXml(xmlTagName(k), v))
+      .join("");
+    return `<${tag}>${inner}</${tag}>`;
+  }
+  return `<${tag}>${escapeXml(xmlCellText(value))}</${tag}>`;
+}
+
 export function xmlFromData(
   data: unknown,
   options: { rootTag?: string; rowTag?: string } = {}
 ): string {
-  const rootTag = options.rootTag || "root";
-  const rowTag = options.rowTag || "row";
+  const rootTag = xmlTagName(options.rootTag || "root");
+  const rowTag = xmlTagName(options.rowTag || "row");
   let inner = "";
   if (typeof data === "string") {
     inner = escapeXml(data);
@@ -197,47 +260,73 @@ export function xmlFromData(
         if (isObjects) {
           const obj = row as Record<string, unknown>;
           const fields = Object.entries(obj)
-            .map(([k, v]) => `<${xmlTagName(k)}>${escapeXml(v == null ? "" : String(v))}</${xmlTagName(k)}>`)
+            .map(([k, v]) => xmlFieldXml(xmlTagName(k), v))
             .join("");
           return `<${rowTag}>${fields}</${rowTag}>`;
         }
         const cells = (row as unknown[])
-          .map((v, i) => `<c${i + 1}>${escapeXml(v == null ? "" : String(v))}</c${i + 1}>`)
+          .map((v, i) => xmlFieldXml(`c${i + 1}`, v))
           .join("");
         return `<${rowTag}>${cells}</${rowTag}>`;
       })
       .join("");
   } else if (isPlainObject(data)) {
     inner = Object.entries(data)
-      .map(([k, v]) => `<${xmlTagName(k)}>${escapeXml(v == null ? "" : String(v))}</${xmlTagName(k)}>`)
+      .map(([k, v]) => xmlFieldXml(xmlTagName(k), v))
       .join("");
   } else if (data != null) {
-    inner = escapeXml(String(data));
+    inner = escapeXml(xmlCellText(data));
   }
   return `<?xml version="1.0" encoding="UTF-8"?>\n<${rootTag}>${inner}</${rootTag}>`;
 }
 
-function xmlValue(node: XmlNode): unknown {
-  const attrEntries = Object.entries(node.attrs).filter(
-    ([k]) => node.tag !== k && !k.includes(":")
-  );
-  if (node.children.length === 0 && attrEntries.length === 0) {
-    return node.text;
-  }
-  const obj: Record<string, unknown> = {};
-  for (const [k, v] of attrEntries) obj[`@${k}`] = v;
-  if (node.text.trim() !== "") obj["#text"] = node.text;
-  for (const c of node.children) {
-    const key = c.local;
-    const value = xmlValue(c);
-    if (key in obj) {
-      const existing = obj[key];
-      obj[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
+function xmlValue(root: XmlNode): unknown {
+  // Iterative post-order walk so deep documents cannot overflow the stack.
+  // When sibling elements share a local name but different qualified tags
+  // (e.g. a:item and b:item), the qualified tag is used as the key so the
+  // two values are not merged into one array.
+  const compute = (node: XmlNode, childValues: Map<XmlNode, unknown>): unknown => {
+    const attrEntries = Object.entries(node.attrs).filter(
+      ([k]) => node.tag !== k && !k.includes(":")
+    );
+    if (node.children.length === 0 && attrEntries.length === 0) {
+      return node.text;
+    }
+    const obj: Record<string, unknown> = {};
+    for (const [k, v] of attrEntries) obj[`@${k}`] = v;
+    if (node.text.trim() !== "") obj["#text"] = node.text;
+    const tagsByLocal = new Map<string, Set<string>>();
+    for (const c of node.children) {
+      const set = tagsByLocal.get(c.local) || new Set<string>();
+      set.add(c.tag);
+      tagsByLocal.set(c.local, set);
+    }
+    for (const c of node.children) {
+      const key = (tagsByLocal.get(c.local)?.size ?? 0) > 1 ? c.tag : c.local;
+      const value = childValues.get(c);
+      if (key in obj) {
+        const existing = obj[key];
+        obj[key] = Array.isArray(existing) ? [...existing, value] : [existing, value];
+      } else {
+        obj[key] = value;
+      }
+    }
+    return obj;
+  };
+  const results = new Map<XmlNode, unknown>();
+  const stack: Array<{ node: XmlNode; visited: boolean }> = [{ node: root, visited: false }];
+  while (stack.length > 0) {
+    const frame = stack.pop() as { node: XmlNode; visited: boolean };
+    if (!frame.visited) {
+      stack.push({ node: frame.node, visited: true });
+      for (let i = frame.node.children.length - 1; i >= 0; i--) {
+        stack.push({ node: frame.node.children[i], visited: false });
+      }
     } else {
-      obj[key] = value;
+      results.set(frame.node, compute(frame.node, results));
     }
   }
-  return obj;
+  return results.get(root);
 }
 
 export function xmlNodeToObject(node: XmlNode): Record<string, unknown> {
@@ -383,6 +472,22 @@ function registerBuiltins(): void {
     },
     extensions: ["xml"],
   });
+  registerFormat("text", {
+    parse: async (input) => toTextAsync(input),
+    stringify: (data, options) => textFromModel(data, String(options?.from || "json"), options || {}),
+    extensions: ["txt", "text"],
+  });
+  registerFormat("markdown", {
+    parse: async (input) => toTextAsync(input),
+    stringify: async (data, options) => markdownFromData(data, options || {}),
+    extensions: ["md", "markdown"],
+  });
+  registerFormat("html", {
+    parse: async (input) => toTextAsync(input),
+    stringify: async (data, options) => htmlFromData(data, options || {}),
+    extensions: ["html", "htm"],
+  });
+  registerFormat("bmp", imageHandler("bmp"));
   registerFormat("png", imageHandler("png"));
   registerFormat("jpg", imageHandler("jpg"));
   registerFormat("gif", imageHandler("gif"));
@@ -434,7 +539,11 @@ function registerBuiltins(): void {
     extensions: ["zlib", "zz"],
   });
   registerFormat("zip", {
-    parse: async (input) => zipRead(await toBytesAsync(input)),
+    parse: async (input, options) =>
+      zipRead(await toBytesAsync(input), {
+        maxUncompressedBytes: options?.maxUncompressedBytes as number | undefined,
+        maxEntries: options?.maxEntries as number | undefined,
+      }),
     stringify: (data, options) => {
       const parts = zipPartsFromData(data);
       return zipWrite(parts, options);
@@ -498,12 +607,14 @@ export async function detectFormat(input: BytesInput | Blob): Promise<string> {
   }
   if (bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b) {
     try {
-      const { files, names } = zipRead(bytes);
+      // Names only: detection must not inflate every entry, and the
+      // format reader would decompress the archive again right after.
+      const names = zipListNames(bytes);
       if (names.some((n: string) => n === "xl/workbook.xml")) return "xlsx";
       if (names.some((n: string) => n === "word/document.xml")) return "docx";
       if (names.some((n: string) => n === "ppt/presentation.xml")) return "pptx";
       if (names.includes("content.xml")) {
-        const content = zipGetText(files, "content.xml") || "";
+        const content = zipReadEntryText(bytes, "content.xml") || "";
         if (content.includes("office:spreadsheet")) return "ods";
       }
       return "zip";
@@ -511,7 +622,8 @@ export async function detectFormat(input: BytesInput | Blob): Promise<string> {
       return "zip";
     }
   }
-  const text = new TextDecoder().decode(bytes.subarray(0, Math.min(bytes.length, 65536)));
+  const sample = bytes.subarray(0, Math.min(bytes.length, 65536));
+  const text = decodeTextBytes(sample);
   const trimmed = text.trim();
   if (trimmed.includes("schemas-microsoft-com:office:spreadsheet")) return "excel-xml";
   if (trimmed.startsWith("<")) {
@@ -523,7 +635,9 @@ export async function detectFormat(input: BytesInput | Blob): Promise<string> {
       JSON.parse(text);
       return "json";
     } catch {
-      return "csv";
+      // A truncated sample of a large JSON document also fails to parse;
+      // the leading bracket still identifies it as JSON, not CSV.
+      return bytes.length > sample.length ? "json" : "csv";
     }
   }
   return "csv";
@@ -538,11 +652,20 @@ export async function detectFormat(input: BytesInput | Blob): Promise<string> {
  * Format is auto-detected unless options.format is given.
  * Pass { meta: true } to also receive the detected format.
  */
+function normalizeFormatName(name: string): string {
+  const format = String(name).toLowerCase();
+  if (format === "jpeg") return "jpg";
+  if (format === "txt") return "text";
+  if (format === "md") return "markdown";
+  if (format === "htm") return "html";
+  return format;
+}
+
 export async function parse(
   input: BytesInput | Blob,
   options: ParseOptions = {}
 ): Promise<unknown> {
-  const format = (options.format || (await detectFormat(input))).toLowerCase();
+  const format = normalizeFormatName(String(options.format || (await detectFormat(input))));
   const handler = formatRegistry.get(format);
   if (!handler) {
     throw new Error(
@@ -563,17 +686,16 @@ export async function stringify(
   data: unknown,
   options: StringifyOptions = {}
 ): Promise<unknown> {
-  const format = String(options.format || "").toLowerCase();
+  const format = normalizeFormatName(String(options.format || ""));
   if (!format) throw new Error('stringify: options.format is required (e.g. { format: "xlsx" })');
   if (format === "html") {
-    const opts = withConfig(options, "html");
-    return docxToHtml(data as unknown as BytesInput | Blob | DocxDocument, opts);
+    return htmlFromData(data, withConfig(options, "html"));
   }
-  if (format === "markdown" || format === "md") {
-    return docxToMarkdown(data as unknown as BytesInput | Blob | DocxDocument);
+  if (format === "markdown") {
+    return markdownFromData(data, options);
   }
-  if (format === "text" || format === "txt") {
-    return textFromModel(data, String(options.from || "json"), options);
+  if (format === "text") {
+    return textFromData(data, options);
   }
   const handler = formatRegistry.get(format);
   if (!handler) {
@@ -585,19 +707,139 @@ export async function stringify(
   return handler.stringify(data, merged);
 }
 
+function cellText(value: unknown): string {
+  if (value == null) return "";
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "object") return JSON.stringify(value) ?? "";
+  return String(value);
+}
+
+function isBytesLike(value: unknown): boolean {
+  return (
+    value instanceof Uint8Array ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value as ArrayBufferView) ||
+    (typeof Blob !== "undefined" && value instanceof Blob)
+  );
+}
+
 function textFromModel(data: unknown, from: string, options: Record<string, unknown>): string {
-  void options;
   if (typeof data === "string") return data;
-  if (from === "docx" && isPlainObject(data) && Array.isArray((data as unknown as DocxDocument).blocks)) {
-    return (data as unknown as DocxDocument).text;
-  }
-  if (from === "pdf" && isPlainObject(data) && typeof (data as { text?: unknown }).text === "string") {
-    return (data as { text: string }).text;
-  }
+  void from;
   if (Array.isArray(data)) {
-    return data.map((row) => (Array.isArray(row) ? row.map((c) => (c == null ? "" : String(c))).join("\t") : String(row))).join("\n");
+    return data
+      .map((row) => (Array.isArray(row) ? row.map(cellText).join("\t") : cellText(row)))
+      .join("\n");
+  }
+  if (isPlainObject(data)) {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.blocks)) {
+      if (typeof obj.text === "string") return obj.text;
+      return (obj.blocks as Array<{ text?: unknown }>)
+        .map((b) => cellText(b?.text))
+        .join("\n");
+    }
+    if (Array.isArray(obj.slides)) {
+      return (obj.slides as Array<{ texts?: string[] }>)
+        .flatMap((s) => s?.texts || [])
+        .join("\n");
+    }
+    if (Array.isArray(obj.sheets)) {
+      try {
+        return modelToRows(data, "xlsx", options as ConvertOptions)
+          .map((row) => row.map(cellText).join("\t"))
+          .join("\n");
+      } catch {
+        return JSON.stringify(data, null, 2);
+      }
+    }
+    if (typeof obj.text === "string") return obj.text;
+    if (Array.isArray(obj.pages)) return obj.pages.map(cellText).join("\n");
   }
   return JSON.stringify(data, null, 2);
+}
+
+async function textFromData(data: unknown, options: Record<string, unknown>): Promise<string> {
+  if (typeof data === "string") return data;
+  if (isBytesLike(data)) {
+    const from = options.from
+      ? normalizeFormatName(String(options.from))
+      : await detectFormat(data as BytesInput | Blob);
+    if (from === "text" || from === "markdown" || from === "html") {
+      return toTextAsync(data);
+    }
+    const parsed = await parse(data as BytesInput | Blob, { format: from });
+    return textFromModel(parsed, from, options);
+  }
+  return textFromModel(data, options.from ? normalizeFormatName(String(options.from)) : "json", options);
+}
+
+async function markdownFromData(data: unknown, options: Record<string, unknown>): Promise<string> {
+  if (typeof data === "string") return data;
+  if (Array.isArray(data)) {
+    const lines = data
+      .map((row) => (Array.isArray(row) ? row.map(cellText).join(" ").trim() : cellText(row)))
+      .filter((line) => line !== "");
+    return lines.length > 0 ? `${lines.join("\n\n")}\n` : "";
+  }
+  if (isBytesLike(data)) {
+    const from = options.from
+      ? normalizeFormatName(String(options.from))
+      : await detectFormat(data as BytesInput | Blob);
+    if (from !== "docx") {
+      const parsed = await parse(data as BytesInput | Blob, { format: from });
+      return markdownFromData(parsed, { ...options, from });
+    }
+    return docxToMarkdown(data as unknown as BytesInput | Blob);
+  }
+  if (isPlainObject(data)) {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.blocks)) {
+      return docxToMarkdown(data as unknown as DocxDocument);
+    }
+    if (Array.isArray(obj.sheets)) {
+      const lines = modelToTextLines(data, "xlsx", options as ConvertOptions);
+      return lines.length > 0 ? `${lines.join("\n\n")}\n` : "";
+    }
+    if (typeof obj.text === "string") {
+      return obj.text.endsWith("\n") ? obj.text : `${obj.text}\n`;
+    }
+  }
+  return textFromModel(data, "json", options);
+}
+
+async function htmlFromData(data: unknown, options: Record<string, unknown>): Promise<string> {
+  if (typeof data === "string") return data;
+  if (Array.isArray(data)) {
+    const rows = (
+      data.length > 0 && isPlainObject(data[0])
+        ? objectsToRowsWithHeader(data as Array<Record<string, unknown>>, options.header !== false)
+        : (data as unknown[][])
+    );
+    const table = htmlTable(rows);
+    if (options.fullPage) {
+      return `<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>${escapeXml(String(options.title || "Document"))}</title></head><body>${table}</body></html>`;
+    }
+    return table;
+  }
+  if (isBytesLike(data)) {
+    const from = options.from
+      ? normalizeFormatName(String(options.from))
+      : await detectFormat(data as BytesInput | Blob);
+    if (from !== "docx") {
+      const parsed = await parse(data as BytesInput | Blob, { format: from });
+      return htmlFromData(parsed, { ...options, from });
+    }
+  }
+  if (isPlainObject(data) && Array.isArray((data as Record<string, unknown>).sheets)) {
+    const rows = modelToRows(data, "xlsx", options as ConvertOptions);
+    const table = htmlTable(rows);
+    if (options.fullPage) {
+      return `<!DOCTYPE html>\n<html lang="en"><head><meta charset="utf-8"><title>${escapeXml(String(options.title || "Document"))}</title></head><body>${table}</body></html>`;
+    }
+    return table;
+  }
+  return docxToHtml(data as unknown as BytesInput | Blob | DocxDocument, options);
 }
 /* ------------------------------------------------------------------ */
 /* convert                                                             */
@@ -708,6 +950,16 @@ function modelToRows(model: any, from: string, options: ConvertOptions): unknown
       for (const t of info.texts || []) rows.push([t]);
       return rows;
     }
+    case "text":
+    case "markdown":
+    case "html": {
+      if (typeof model !== "string") return [[cellText(model)]];
+      const lines = model.split(/\r\n|\n|\r/);
+      // A single trailing newline terminates the last line; it does not
+      // start a new empty row.
+      if (lines.length > 0 && lines[lines.length - 1] === "" && /(?:\r|\n)$/.test(model)) lines.pop();
+      return lines.map((line: string) => [line]);
+    }
     default:
       throw new Error(`convert: cannot derive rows from "${from}"`);
   }
@@ -732,7 +984,7 @@ function modelToTextLines(model: any, from: string, options: ConvertOptions): st
     case "xml": {
       const rows = modelToRows(model, from, options);
       return rows
-        .map((row) => row.map((c) => (c == null ? "" : String(c))).join(" ").trim())
+        .map((row) => row.map(cellText).join(" ").trim())
         .filter((line) => line !== "");
     }
     case "svg":
@@ -832,7 +1084,7 @@ function htmlTable(rows: unknown[][]): string {
         `<tr>${row
           .map((c) => {
             const tag = rIdx === 0 ? "th" : "td";
-            return `<${tag}>${escapeXml(c == null ? "" : String(c))}</${tag}>`;
+            return `<${tag}>${escapeXml(cellText(c))}</${tag}>`;
           })
           .join("")}</tr>`
     )
@@ -853,8 +1105,10 @@ export async function convert(
 ): Promise<unknown> {
   const toRaw = String(options.to || options.target || "").toLowerCase();
   if (!toRaw) throw new Error('convert: options.to is required (e.g. { to: "xlsx" })');
-  const to = toRaw === "jpeg" ? "jpg" : toRaw;
-  const from = String(options.from || options.format || (await detectFormat(input))).toLowerCase();
+  const to = normalizeFormatName(toRaw);
+  const from = normalizeFormatName(
+    String(options.from || options.format || (await detectFormat(input)))
+  );
 
   // Image-to-image goes straight through the image converter
   // (avoids a lossy model round-trip and works for SVG sources).
@@ -862,8 +1116,13 @@ export async function convert(
     return convertImage(input, { ...(options as ConvertImageOptionsLike), to: to as "png" | "jpg" | "svg" });
   }
 
+  // The sheet option selects a sheet from the full workbook model below;
+  // do not forward it to the reader, which would pre-filter the sheets
+  // and make numeric indexes (sheet: 1) miss.
+  const { sheet: _convertSheet, ...parseOptions } = options;
+  void _convertSheet;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const model: any = await parse(input, { ...options, format: from });
+  const model: any = await parse(input, { ...parseOptions, format: from });
 
   if (to === from) {
     return stringify(model, { ...options, format: to });
@@ -1113,7 +1372,7 @@ export async function decompressData(
       }
     }
     case "zip":
-      return zipRead(bytes).files;
+      return zipRead(bytes, { maxUncompressedBytes: options.maxBytes }).files;
     default:
       throw new Error(`decompressData: unknown format "${format}"`);
   }
@@ -1207,6 +1466,8 @@ export const csv = {
   stringify: stringifyCsv,
   parseObjects: (text: string, options?: Record<string, unknown>) =>
     parseCsv(text, { ...(options || {}), header: true }),
+  parseStream: parseCsvStream,
+  parseAsync: parseCsvAsync,
 };
 
 export const docx = {
@@ -1244,6 +1505,17 @@ export const gif = {
   info: (input: BytesInput) => imageInfo(input),
 };
 
+export const jpeg = {
+  decode: decodeJpeg,
+  encode: encodeJpeg,
+  info: (input: BytesInput) => imageInfo(input),
+};
+
+export const bmp = {
+  decode: decodeBmp,
+  info: (input: BytesInput) => imageInfo(input),
+};
+
 export const png = {
   decode: decodePng,
   encode: encodePng,
@@ -1258,6 +1530,9 @@ export const svg = {
 export const image = {
   decodePng,
   encodePng,
+  decodeJpeg,
+  encodeJpeg,
+  decodeBmp,
   parseSvg,
   writeSvg,
   svgTable,
@@ -1293,7 +1568,10 @@ export const xml = {
 
 export const zip = {
   read: zipRead,
+  readFiltered: zipReadFiltered,
   write: zipWrite,
+  listNames: zipListNames,
+  readEntryText: zipReadEntryText,
   inflate,
   deflate: deflateCompress,
   zlib: zlibCompress,
@@ -1321,6 +1599,8 @@ export {
   writeXlsxAsync,
   readXlsx,
   parseCsv,
+  parseCsvStream,
+  parseCsvAsync,
   stringifyCsv,
   writeDocx,
   readDocx,
@@ -1330,10 +1610,16 @@ export {
   readPdf,
   decodePng,
   encodePng,
+  decodeJpeg,
+  encodeJpeg,
+  decodeBmp,
   parseXml,
   textContent,
   zipRead,
+  zipReadFiltered,
   zipWrite,
+  zipListNames,
+  zipReadEntryText,
   inflate,
   deflateCompress,
   zlibCompress,
@@ -1356,8 +1642,9 @@ export type {
   XlsxCommentInput,
   XlsxImageInput,
   XlsxDataValidation,
+  XlsxConditionalFormatting,
 } from "./xlsx.js";
-export type { CsvParseOptions, CsvStringifyOptions } from "./csv.js";
+export type { CsvParseOptions, CsvStringifyOptions, CsvChunk, CsvChunkSource } from "./csv.js";
 export type {
   DocxDocument,
   DocxReadBlock,
@@ -1377,6 +1664,7 @@ export type {
 } from "./pptx.js";
 export type {
   PdfDocument,
+  PdfFormField,
   PdfWriteOptions,
   PdfReadOptions,
   PdfImageInfo,
@@ -1395,6 +1683,7 @@ export default {
   getConfig,
   registerFormat,
   unregisterFormat,
+  resetFormats,
   listFormats,
   compressData,
   decompressData,
@@ -1409,6 +1698,8 @@ export default {
   ods,
   excelXml,
   gif,
+  jpeg,
+  bmp,
   png,
   svg,
   xml,

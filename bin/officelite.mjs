@@ -37,6 +37,8 @@ Examples:
   officelite info deck.pptx
 `;
 
+const VALUE_FLAGS = new Set(["from", "to", "sheet", "format"]);
+
 function parseArgs(argv) {
   const args = { _: [], flags: {} };
   for (let i = 0; i < argv.length; i++) {
@@ -44,10 +46,17 @@ function parseArgs(argv) {
     if (arg === "--help" || arg === "-h") args.flags.help = true;
     else if (arg === "--header") args.flags.header = true;
     else if (arg === "--no-header") args.flags.header = false;
-    else if (arg === "--from" || arg === "--to" || arg === "--sheet" || arg === "--format") {
-      args.flags[arg.slice(2)] = argv[++i];
-    } else if (arg.startsWith("--")) {
-      args.flags[arg.slice(2)] = true;
+    else if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      const key = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+      if (eq !== -1) {
+        args.flags[key] = arg.slice(eq + 1);
+      } else if (VALUE_FLAGS.has(key)) {
+        if (i + 1 >= argv.length) throw new Error(`--${key} requires a value`);
+        args.flags[key] = argv[++i];
+      } else {
+        args.flags[key] = true;
+      }
     } else {
       args._.push(arg);
     }
@@ -56,7 +65,7 @@ function parseArgs(argv) {
 }
 
 function sheetValue(raw) {
-  if (raw == null) return undefined;
+  if (raw == null || raw === true) return undefined;
   const n = Number(raw);
   return Number.isInteger(n) && String(raw).trim() !== "" ? n : raw;
 }
@@ -67,7 +76,7 @@ async function cmdConvert(args) {
     console.error("Usage: officelite convert <input> <output>");
     process.exit(1);
   }
-  const bytes = new Uint8Array(await readFile(inputPath));
+  const bytes = await readInput(inputPath);
   const from = args.flags.from || formatFromFilename(inputPath) || (await detectFormat(bytes));
   const to = args.flags.to || formatFromFilename(outputPath);
   if (!to) {
@@ -90,6 +99,7 @@ async function cmdConvert(args) {
 
 function summarize(format, model, bytes) {
   const summary = { format, bytes: bytes.length };
+  if (model?.error) summary.error = model.error;
   if (format === "xlsx" && model?.sheets) {
     summary.sheets = model.sheets.map((s) => ({
       name: s.name,
@@ -139,16 +149,19 @@ async function cmdInfo(args) {
     console.error("Usage: officelite info <input>");
     process.exit(1);
   }
-  const bytes = new Uint8Array(await readFile(inputPath));
+  const bytes = await readInput(inputPath);
   const format =
     args.flags.format || formatFromFilename(inputPath) || (await detectFormat(bytes));
   let model;
+  let failed = false;
   try {
     model = await parse(bytes, { format });
   } catch (err) {
     model = { error: err.message };
+    failed = true;
   }
   console.log(JSON.stringify(summarize(format, model, bytes), null, 2));
+  if (failed) process.exit(1);
 }
 
 async function main() {
@@ -164,6 +177,20 @@ async function main() {
   else {
     console.error(`Unknown command "${command}"\n\n${USAGE}`);
     process.exit(1);
+  }
+}
+
+async function readInput(path) {
+  try {
+    return new Uint8Array(await readFile(path));
+  } catch (err) {
+    const reason =
+      err?.code === "ENOENT"
+        ? "no such file"
+        : err?.code === "EISDIR"
+          ? "is a directory"
+          : err?.message || String(err);
+    throw new Error(`cannot read "${path}" (${reason})`);
   }
 }
 

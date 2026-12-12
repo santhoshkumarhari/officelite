@@ -18,19 +18,21 @@ export interface XmlRaw {
   __rawXml: string;
 }
 
+const XML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;" };
+const ATTR_ESCAPES: Record<string, string> = { ...XML_ESCAPES, '"': "&quot;" };
+
 export function escapeXml(value: unknown): string {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  const text = String(value ?? "");
+  return text.includes("&") || text.includes("<") || text.includes(">")
+    ? text.replace(/[&<>]/g, (ch) => XML_ESCAPES[ch])
+    : text;
 }
 
 export function escapeAttr(value: unknown): string {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  const text = String(value ?? "");
+  return text.includes("&") || text.includes("<") || text.includes(">") || text.includes('"')
+    ? text.replace(/[&<>"]/g, (ch) => ATTR_ESCAPES[ch])
+    : text;
 }
 
 const NAMED_ENTITIES: Record<string, string> = {
@@ -39,6 +41,31 @@ const NAMED_ENTITIES: Record<string, string> = {
   gt: ">",
   quot: '"',
   apos: "'",
+  // Common HTML entities found in SVG/HTML-flavoured XML. Unknown
+  // entities are still left untouched (no XXE expansion).
+  nbsp: "\u00a0",
+  copy: "©",
+  reg: "®",
+  trade: "™",
+  hellip: "…",
+  mdash: "—",
+  ndash: "–",
+  lsquo: "‘",
+  rsquo: "’",
+  ldquo: "“",
+  rdquo: "”",
+  bull: "•",
+  middot: "·",
+  laquo: "«",
+  raquo: "»",
+  deg: "°",
+  plusmn: "±",
+  times: "×",
+  divide: "÷",
+  euro: "€",
+  pound: "£",
+  yen: "¥",
+  cent: "¢",
 };
 
 export function decodeEntities(text: string): string {
@@ -95,13 +122,28 @@ export function elem(
 ): string {
   let attrString = "";
   if (attrs) {
-    for (const [key, value] of Object.entries(attrs)) {
+    for (const key of Object.keys(attrs)) {
+      const value = attrs[key];
       if (value == null || value === false) continue;
       attrString += ` ${key}="${escapeAttr(value === true ? "true" : value)}"`;
     }
   }
-  const flat = children.flat(Infinity) as unknown[];
-  const inner = flat.map(renderChild).join("");
+  let inner: string;
+  if (children.length === 1 && isRaw(children[0])) {
+    inner = (children[0] as XmlRaw).__rawXml;
+  } else if (children.length === 0) {
+    inner = "";
+  } else {
+    let hasNestedArray = false;
+    for (const child of children) {
+      if (Array.isArray(child)) {
+        hasNestedArray = true;
+        break;
+      }
+    }
+    const flat = hasNestedArray ? (children.flat(Infinity) as unknown[]) : children;
+    inner = flat.map(renderChild).join("");
+  }
   if (!inner) return `<${name}${attrString}/>`;
   return `<${name}${attrString}>${inner}</${name}>`;
 }
@@ -113,16 +155,47 @@ export const XML_DECL =
 /* Parser                                                              */
 /* ------------------------------------------------------------------ */
 
+function isXmlSpace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f" || ch === "\v";
+}
+
 function parseAttrs(source: string): Record<string, string> {
   const attrs: Record<string, string> = {};
-  const re = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(source))) {
-    const name = m[1];
-    const value = decodeEntities(m[2] ?? m[3] ?? m[4] ?? "");
-    attrs[name] = value;
-    const local = localName(name);
-    if (!(local in attrs)) attrs[local] = value;
+  const n = source.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && isXmlSpace(source[i])) i++;
+    if (i >= n) break;
+    const nameStart = i;
+    while (i < n && source[i] !== "=" && source[i] !== ">" && source[i] !== "/" && !isXmlSpace(source[i])) i++;
+    const name = source.slice(nameStart, i);
+    if (!name) {
+      i++;
+      continue;
+    }
+    while (i < n && isXmlSpace(source[i])) i++;
+    let value = "";
+    if (source[i] === "=") {
+      i++;
+      while (i < n && isXmlSpace(source[i])) i++;
+      const quote = source[i];
+      if (quote === '"' || quote === "'") {
+        const close = source.indexOf(quote, i + 1);
+        value = close === -1 ? source.slice(i + 1) : source.slice(i + 1, close);
+        i = close === -1 ? n : close + 1;
+      } else {
+        const valueStart = i;
+        while (i < n && !isXmlSpace(source[i]) && source[i] !== ">") i++;
+        value = source.slice(valueStart, i);
+      }
+    }
+    const decoded = decodeEntities(value);
+    attrs[name] = decoded;
+    const ci = name.lastIndexOf(":");
+    if (ci >= 0) {
+      const local = name.slice(ci + 1);
+      if (!(local in attrs)) attrs[local] = decoded;
+    }
   }
   return attrs;
 }
@@ -132,9 +205,39 @@ function parseAttrs(source: string): Record<string, string> {
  * (or a synthetic `#document` node when there is no single root).
  * Lenient: mismatched closing tags auto-close open elements.
  */
+function decodeXmlBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    return new TextDecoder().decode(bytes.subarray(3));
+  }
+  // BOM-less UTF-16 heuristic, mirroring decodeTextBytes in zip.ts.
+  const sampleLen = Math.min(bytes.length, 1024);
+  if (sampleLen >= 8) {
+    let evenZeros = 0;
+    let oddZeros = 0;
+    let pairs = 0;
+    for (let i = 0; i + 1 < sampleLen; i += 2) {
+      pairs++;
+      if (bytes[i] === 0) evenZeros++;
+      if (bytes[i + 1] === 0) oddZeros++;
+    }
+    if (pairs > 0 && oddZeros / pairs > 0.5 && evenZeros / pairs < 0.1) {
+      return new TextDecoder("utf-16le").decode(bytes);
+    }
+    if (pairs > 0 && evenZeros / pairs > 0.5 && oddZeros / pairs < 0.1) {
+      return new TextDecoder("utf-16be").decode(bytes);
+    }
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 export function parseXml(input: string | Uint8Array): XmlNode {
-  const text =
-    typeof input === "string" ? input : new TextDecoder().decode(input);
+  const text = typeof input === "string" ? input : decodeXmlBytes(input);
   const root: XmlNode = {
     tag: "#document",
     local: "#document",
@@ -180,30 +283,57 @@ export function parseXml(input: string | Uint8Array): XmlNode {
       }
       i = end === -1 ? len : end + 1;
     } else {
-      // Opening or self-closing tag: find '>' respecting quotes.
-      let j = lt + 1;
-      let quote: string | null = null;
-      while (j < len) {
-        const ch = text[j];
-        if (quote) {
-          if (ch === quote) quote = null;
-        } else if (ch === '"' || ch === "'") {
-          quote = ch;
-        } else if (ch === ">") {
-          break;
+      // Opening or self-closing tag: find '>' respecting quotes. Fast path
+      // when no quote precedes the first '>'.
+      let j = text.indexOf(">", lt + 1);
+      if (j === -1) {
+        j = len;
+      } else {
+        // Bounded scan for any quote inside this tag only; an unbounded
+        // indexOf for '"' or "'" could scan to end-of-input per tag on
+        // quote-free stretches (e.g. shared-string tables), which is
+        // quadratic. Attr-bearing tags hit a quote within a few chars.
+        let quoteBeforeClose = false;
+        for (let k = lt + 1; k < j; k++) {
+          const qc = text[k];
+          if (qc === '"' || qc === "'") {
+            quoteBeforeClose = true;
+            break;
+          }
         }
-        j++;
+        if (quoteBeforeClose) {
+          let quote: string | null = null;
+          j = lt + 1;
+          while (j < len) {
+            const ch = text[j];
+            if (quote) {
+              if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") {
+              quote = ch;
+            } else if (ch === ">") {
+              break;
+            }
+            j++;
+          }
+        }
       }
-      const inside = text.slice(lt + 1, j);
-      const selfClosing = /\/\s*$/.test(inside);
-      const body = (selfClosing ? inside.replace(/\/\s*$/, "") : inside).trim();
-      const spaceIdx = body.search(/\s/);
-      const tag = spaceIdx === -1 ? body : body.slice(0, spaceIdx);
-      const attrSource = spaceIdx === -1 ? "" : body.slice(spaceIdx + 1);
+      let bodyStart = lt + 1;
+      while (bodyStart < j && isXmlSpace(text[bodyStart])) bodyStart++;
+      let bodyEnd = j;
+      while (bodyEnd > bodyStart && isXmlSpace(text[bodyEnd - 1])) bodyEnd--;
+      const selfClosing = bodyEnd > bodyStart && text[bodyEnd - 1] === "/";
+      if (selfClosing) {
+        bodyEnd--;
+        while (bodyEnd > bodyStart && isXmlSpace(text[bodyEnd - 1])) bodyEnd--;
+      }
+      let tagEnd = bodyStart;
+      while (tagEnd < bodyEnd && !isXmlSpace(text[tagEnd])) tagEnd++;
+      const tag = text.slice(bodyStart, tagEnd);
+      const ci = tag.lastIndexOf(":");
       const node: XmlNode = {
         tag,
-        local: localName(tag),
-        attrs: parseAttrs(attrSource),
+        local: ci >= 0 ? tag.slice(ci + 1) : tag,
+        attrs: parseAttrs(text.slice(tagEnd, bodyEnd)),
         children: [],
         text: "",
       };
@@ -220,8 +350,14 @@ export function parseXml(input: string | Uint8Array): XmlNode {
 /** All descendant text (including children's), like DOM textContent. */
 export function textContent(node: XmlNode | null | undefined): string {
   if (!node) return "";
-  let out = node.text || "";
-  for (const childNode of node.children) out += textContent(childNode);
+  // Iterative preorder walk so deeply nested input cannot overflow the stack.
+  let out = "";
+  const stack: XmlNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop() as XmlNode;
+    out += current.text || "";
+    for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
+  }
   return out;
 }
 
@@ -230,10 +366,11 @@ export function find(
   local: string
 ): XmlNode | null {
   if (!node) return null;
-  if (node.local === local) return node;
-  for (const childNode of node.children) {
-    const hit = find(childNode, local);
-    if (hit) return hit;
+  const stack: XmlNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop() as XmlNode;
+    if (current.local === local) return current;
+    for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
   }
   return null;
 }
@@ -244,9 +381,11 @@ export function findAll(
   out: XmlNode[] = []
 ): XmlNode[] {
   if (!node) return out;
-  for (const childNode of node.children) {
-    if (childNode.local === local) out.push(childNode);
-    findAll(childNode, local, out);
+  const stack: XmlNode[] = [node];
+  while (stack.length > 0) {
+    const current = stack.pop() as XmlNode;
+    if (current !== node && current.local === local) out.push(current);
+    for (let i = current.children.length - 1; i >= 0; i--) stack.push(current.children[i]);
   }
   return out;
 }
@@ -269,14 +408,44 @@ export function childrenOf(
 
 /** Serialise a parsed node back to XML (lossy: formatting/comments dropped). */
 export function nodeToString(node: XmlNode): string {
-  if (!node || node.tag === "#document") {
-    return (node?.children || []).map(nodeToString).join("") + escapeXml(node?.text || "");
+  // Explicit stack so deeply nested trees cannot overflow the call stack.
+  type Frame =
+    | { kind: "raw"; text: string }
+    | { kind: "close"; tag: string }
+    | { kind: "node"; value: XmlNode };
+  const parts: string[] = [];
+  const stack: Frame[] = [{ kind: "node", value: node }];
+  while (stack.length > 0) {
+    const frame = stack.pop() as Frame;
+    if (frame.kind === "raw") {
+      parts.push(frame.text);
+      continue;
+    }
+    if (frame.kind === "close") {
+      parts.push(`</${frame.tag}>`);
+      continue;
+    }
+    const current = frame.value;
+    if (!current || current.tag === "#document") {
+      stack.push({ kind: "raw", text: escapeXml(current?.text || "") });
+      const children = current?.children || [];
+      for (let i = children.length - 1; i >= 0; i--) stack.push({ kind: "node", value: children[i] });
+      continue;
+    }
+    const attrs = Object.entries(current.attrs)
+      .filter(([key]) => !key.includes(":") || current.tag.includes(":"))
+      .map(([key, value]) => ` ${key}="${escapeAttr(value)}"`)
+      .join("");
+    if (!current.text && current.children.length === 0) {
+      parts.push(`<${current.tag}${attrs}/>`);
+      continue;
+    }
+    parts.push(`<${current.tag}${attrs}>`);
+    stack.push({ kind: "close", tag: current.tag });
+    for (let i = current.children.length - 1; i >= 0; i--) {
+      stack.push({ kind: "node", value: current.children[i] });
+    }
+    if (current.text) stack.push({ kind: "raw", text: escapeXml(current.text) });
   }
-  const attrs = Object.entries(node.attrs)
-    .filter(([key]) => !key.includes(":") || node.tag.includes(":"))
-    .map(([key, value]) => ` ${key}="${escapeAttr(value)}"`)
-    .join("");
-  const inner = escapeXml(node.text) + node.children.map(nodeToString).join("");
-  if (!inner) return `<${node.tag}${attrs}/>`;
-  return `<${node.tag}${attrs}>${inner}</${node.tag}>`;
+  return parts.join("");
 }
