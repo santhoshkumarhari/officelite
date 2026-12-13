@@ -6,3 +6,4 @@ examples/output/
 *.log
 *.tgz
 HANDOFF.md
+coverage/
