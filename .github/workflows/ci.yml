@@ -23,6 +23,9 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci
+      # No eslint under TypeScript 7 (typescript-eslint unsupported); the
+      # typecheck is the static gate and runs before the build+test step.
+      - run: npm run typecheck
       # npm test runs the full build (ESM + CJS + browser bundles + size
       # budgets) and then the node:test suites, including packaging tests.
       - run: npm test

@@ -6,7 +6,8 @@
  *   officelite info <input> [--format <format>]
  *   officelite --help
  */
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import {
   convert,
   parse,
@@ -20,7 +21,13 @@ const USAGE = `officelite v${version} — convert and inspect office files
 
 Usage:
   officelite convert <input> <output> [options]
+  officelite convert --batch <inputs...> --out-dir <dir> --to <format>
   officelite info <input> [options]
+  officelite --version
+
+Use "-" for stdin/stdout where a file path is expected, e.g.
+  officelite convert - out.json --from csv
+  officelite convert in.csv - --to json
 
 Convert options:
   --from <format>   Input format (default: from extension / sniffing)
@@ -28,7 +35,10 @@ Convert options:
   --sheet <value>   Sheet name or 0-based index (xlsx)
   --header          Treat first row as headers (default for objects)
   --no-header       Do not treat first row as headers
+  --batch           Convert every input into --out-dir (requires --to and --out-dir)
+  --out-dir <dir>   Output directory for --batch
   --help, -h        Show this help
+  --version, -v     Show version
 
 Examples:
   officelite convert data.csv data.xlsx
@@ -37,13 +47,14 @@ Examples:
   officelite info deck.pptx
 `;
 
-const VALUE_FLAGS = new Set(["from", "to", "sheet", "format"]);
+const VALUE_FLAGS = new Set(["from", "to", "sheet", "format", "out-dir"]);
 
 function parseArgs(argv) {
   const args = { _: [], flags: {} };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--help" || arg === "-h") args.flags.help = true;
+    else if (arg === "--version" || arg === "-v") args.flags.version = true;
     else if (arg === "--header") args.flags.header = true;
     else if (arg === "--no-header") args.flags.header = false;
     else if (arg.startsWith("--")) {
@@ -71,6 +82,7 @@ function sheetValue(raw) {
 }
 
 async function cmdConvert(args) {
+  if (args.flags.batch) return cmdConvertBatch(args);
   const [inputPath, outputPath] = args._;
   if (!inputPath || !outputPath) {
     console.error("Usage: officelite convert <input> <output>");
@@ -89,12 +101,59 @@ async function cmdConvert(args) {
     sheet: sheetValue(args.flags.sheet),
     header: args.flags.header,
   });
+  if (outputPath === "-") {
+    process.stdout.write(typeof result === "string" ? result : Buffer.from(result));
+    return;
+  }
   if (typeof result === "string") {
     await writeFile(outputPath, result, "utf8");
   } else {
     await writeFile(outputPath, result);
   }
   console.log(`${inputPath} (${from}) -> ${outputPath} (${to})`);
+}
+
+async function cmdConvertBatch(args) {
+  const inputs = args._;
+  const outDir = args.flags["out-dir"];
+  const to = args.flags.to;
+  if (!inputs.length) {
+    console.error("Usage: officelite convert --batch <inputs...> --out-dir <dir> --to <format>");
+    process.exit(1);
+  }
+  if (!outDir) {
+    console.error("--batch requires --out-dir <dir>");
+    process.exit(1);
+  }
+  if (!to) {
+    console.error("--batch requires --to <format>");
+    process.exit(1);
+  }
+  await mkdir(outDir, { recursive: true });
+  let failed = 0;
+  for (const inputPath of inputs) {
+    try {
+      const bytes = await readInput(inputPath);
+      const from = args.flags.from || formatFromFilename(inputPath) || (await detectFormat(bytes));
+      const outputPath = join(outDir, `${basename(inputPath).replace(/\.[^.]*$/, "")}.${to}`);
+      const result = await convert(bytes, {
+        from,
+        to,
+        sheet: sheetValue(args.flags.sheet),
+        header: args.flags.header,
+      });
+      if (typeof result === "string") {
+        await writeFile(outputPath, result, "utf8");
+      } else {
+        await writeFile(outputPath, result);
+      }
+      console.log(`${inputPath} (${from}) -> ${outputPath} (${to})`);
+    } catch (err) {
+      failed++;
+      console.error(`officelite: ${inputPath}: ${err?.message || err}`);
+    }
+  }
+  if (failed) process.exit(1);
 }
 
 function summarize(format, model, bytes) {
@@ -166,6 +225,10 @@ async function cmdInfo(args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (args.flags.version) {
+    console.log(version);
+    return;
+  }
   if (args.flags.help || args._.length === 0) {
     console.log(USAGE);
     return;
@@ -181,6 +244,11 @@ async function main() {
 }
 
 async function readInput(path) {
+  if (path === "-") {
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    return new Uint8Array(Buffer.concat(chunks));
+  }
   try {
     return new Uint8Array(await readFile(path));
   } catch (err) {

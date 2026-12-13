@@ -114,12 +114,28 @@ describe("configuration and plugins", () => {
         ["1", "2"],
       ]);
     } finally {
-      ol.configure({ csv: {} });
+      ol.resetConfig();
     }
     ol.configure({ xlsx: { creator: "Configured" } });
     const buf = await stringify([["x"]], { format: "xlsx" });
     const wb = await xlsx.read(buf);
     assert.equal(wb.props.creator, "Configured");
+  });
+
+  it("resetConfig() clears configured defaults", async () => {
+    ol.configure({ csv: { delimiter: ";" } });
+    try {
+      assert.equal(ol.getConfig().csv.delimiter, ";");
+      assert.deepEqual(ol.resetConfig(), {});
+      assert.deepEqual(ol.getConfig(), {});
+      const rows = await parse("a,b\n1,2\n", { format: "csv" });
+      assert.deepEqual(rows, [
+        ["a", "b"],
+        ["1", "2"],
+      ]);
+    } finally {
+      ol.resetConfig();
+    }
   });
 
   it("registers, uses, and unregisters a custom format", async () => {

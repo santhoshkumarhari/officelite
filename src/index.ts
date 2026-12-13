@@ -122,6 +122,12 @@ export function getConfig(): Record<string, unknown> {
   return cloneConfigValue(globalConfig) as Record<string, unknown>;
 }
 
+/** Clears every default set with configure(), returning the empty config. */
+export function resetConfig(): Record<string, unknown> {
+  globalConfig = {};
+  return getConfig();
+}
+
 function withConfig<T extends Record<string, unknown>>(
   options: T | undefined,
   format?: string
@@ -1670,7 +1676,7 @@ export type {
   PdfImageInfo,
   PdfAnnotation,
 } from "./pdf.js";
-export type { XmlNode } from "./xml.js";
+export type { XmlNode, XmlParseOptions } from "./xml.js";
 export type { BytesInput } from "./zip.js";
 
 export default {
@@ -1681,6 +1687,7 @@ export default {
   detectFormat,
   configure,
   getConfig,
+  resetConfig,
   registerFormat,
   unregisterFormat,
   resetFormats,

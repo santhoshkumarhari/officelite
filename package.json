@@ -54,9 +54,10 @@
     "check:size": "node scripts/check-size.mjs",
     "check:package": "publint && attw --pack . --exclude-entrypoints ./dist/officelite.umd.cjs",
     "test": "npm run build && node --test",
+    "test:dist": "node --test",
     "example": "npm run build && node examples/node-demo.mjs",
     "cli": "npm run build && node bin/officelite.mjs",
-    "prepublishOnly": "npm run build && node --test"
+    "prepublishOnly": "npm run typecheck && npm run build && node --test"
   },
   "keywords": [
     "xlsx",

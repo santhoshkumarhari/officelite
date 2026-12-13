@@ -218,11 +218,28 @@ interface Huffman {
   symbols: Int32Array;
 }
 
-function buildHuffman(lengths: number[]): Huffman {
+function buildHuffman(lengths: number[], allowEmpty = false): Huffman {
   // Canonical Huffman decoding tables (puff-style): symbols sorted by
   // (code length, symbol), decoded by range checks instead of a hash map.
   const counts = new Int32Array(MAX_BITS + 1);
-  for (const len of lengths) if (len) counts[len]++;
+  for (const len of lengths) {
+    if (len > MAX_BITS) throw new Error("Invalid DEFLATE code length");
+    if (len) counts[len]++;
+  }
+  // Kraft check: over-subscribed lengths are never valid. Incomplete codes are
+  // only valid as a single-symbol code (or an empty distance code, which fails
+  // cleanly if a distance is ever decoded from it).
+  let left = 1;
+  let codeCount = 0;
+  for (let len = 1; len <= MAX_BITS; len++) {
+    left <<= 1;
+    left -= counts[len];
+    codeCount += counts[len];
+    if (left < 0) throw new Error("Over-subscribed DEFLATE code lengths");
+  }
+  if (left > 0 && codeCount !== 1 && !(allowEmpty && codeCount === 0)) {
+    throw new Error("Incomplete DEFLATE code lengths");
+  }
   let total = 0;
   for (let len = 1; len <= MAX_BITS; len++) total += counts[len];
   const symbols = new Int32Array(total);
@@ -347,20 +364,23 @@ export function inflate(data: BytesInput, options: InflateOptions = {}): Uint8Ar
           } else if (symbol === 16) {
             if (i === 0) throw new Error("Invalid DEFLATE repeat with no previous length");
             const repeat = 3 + reader.get(2);
+            if (i + repeat > lengths.length) throw new Error("Invalid DEFLATE code length repeat");
             const prev = lengths[i - 1];
             for (let r = 0; r < repeat; r++) lengths[i++] = prev;
           } else if (symbol === 17) {
             const repeat = 3 + reader.get(3);
+            if (i + repeat > lengths.length) throw new Error("Invalid DEFLATE code length repeat");
             for (let r = 0; r < repeat; r++) lengths[i++] = 0;
           } else {
             const repeat = 11 + reader.get(7);
+            if (i + repeat > lengths.length) throw new Error("Invalid DEFLATE code length repeat");
             for (let r = 0; r < repeat; r++) lengths[i++] = 0;
           }
         }
         litLengths = lengths.slice(0, hlit);
         distLengths = lengths.slice(hlit);
       }
-      inflateBlock(reader, buildHuffman(litLengths), buildHuffman(distLengths), out, maxBytes);
+      inflateBlock(reader, buildHuffman(litLengths), buildHuffman(distLengths, true), out, maxBytes);
     } else {
       throw new Error("Invalid DEFLATE block type");
     }

@@ -236,7 +236,27 @@ function decodeXmlBytes(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
-export function parseXml(input: string | Uint8Array): XmlNode {
+export interface XmlParseOptions {
+  /** Maximum input length (bytes for Uint8Array, characters for string). Default: 512 MB. */
+  maxLength?: number;
+  /** Maximum element nesting depth. Default: 10000 (the parser is iterative; the cap bounds tree walks downstream). */
+  maxDepth?: number;
+  /** Maximum number of elements. Default: 2,000,000. */
+  maxNodes?: number;
+}
+
+export function parseXml(input: string | Uint8Array, options: XmlParseOptions = {}): XmlNode {
+  const maxLength = options.maxLength ?? 512 * 1024 * 1024;
+  const maxDepth = options.maxDepth ?? 10_000;
+  const maxNodes = options.maxNodes ?? 2_000_000;
+  if (!(maxLength > 0) || !(maxDepth >= 1) || !(maxNodes >= 1)) {
+    throw new Error("officelite: XML limits must be positive");
+  }
+  const inputLength = typeof input === "string" ? input.length : input.byteLength;
+  if (inputLength > maxLength) {
+    throw new Error(`XML input (${inputLength}) exceeds maximum length (${maxLength})`);
+  }
+  let nodeCount = 0;
   const text = typeof input === "string" ? input : decodeXmlBytes(input);
   const root: XmlNode = {
     tag: "#document",
@@ -337,8 +357,12 @@ export function parseXml(input: string | Uint8Array): XmlNode {
         children: [],
         text: "",
       };
+      if (++nodeCount > maxNodes) throw new Error(`XML document exceeds maximum element count (${maxNodes})`);
       top().children.push(node);
-      if (!selfClosing) stack.push(node);
+      if (!selfClosing) {
+        stack.push(node);
+        if (stack.length - 1 > maxDepth) throw new Error(`XML document exceeds maximum depth (${maxDepth})`);
+      }
       i = j + 1;
     }
   }

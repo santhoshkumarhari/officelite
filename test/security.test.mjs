@@ -43,6 +43,21 @@ describe("zip bombs and resource limits", () => {
   });
 });
 
+describe("XML size caps", () => {
+  it("enforces maxLength, maxDepth and maxNodes", () => {
+    assert.throws(() => parseXml("<r>hello</r>", { maxLength: 5 }), /exceeds maximum length/);
+    assert.throws(() => parseXml("<a><b><c></c></b></a>", { maxDepth: 2 }), /exceeds maximum depth/);
+    assert.throws(() => parseXml("<r><a/><b/><c/></r>", { maxNodes: 2 }), /exceeds maximum element count/);
+    assert.throws(() => parseXml("<r/>", { maxDepth: 0 }), /limits must be positive/);
+  });
+
+  it("parses normally under the caps", () => {
+    const node = parseXml("<r><a>1</a></r>", { maxDepth: 5, maxNodes: 10, maxLength: 100 });
+    assert.equal(node.local, "r");
+    assert.equal(textContent(node), "1");
+  });
+});
+
 describe("prototype pollution resistance", () => {
   it("CSV __proto__ header does not pollute Object.prototype", () => {
     const rows = csv.parse("__proto__,a\npolluted,1\n", { header: true });
